@@ -14,8 +14,10 @@ struct NodesView: View {
     @State private var showCustomJSON = false
     @State private var customName = ""
     @State private var customJSONText = ""
+    @State private var showDnsSheet = false
     @State private var sharePayload: String?
     @State private var showShareSheet = false
+    @State private var profileToDelete: Profile?
 
     private var displayedProfiles: [Profile] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -23,6 +25,7 @@ struct NodesView: View {
             q.isEmpty
                 || p.name.lowercased().contains(q)
                 || p.host.lowercased().contains(q)
+                || p.typeLabel.lowercased().contains(q)
                 || p.protocolType.lowercased().contains(q)
         }
         if vpn.sortByPing {
@@ -38,101 +41,150 @@ struct NodesView: View {
     }
 
     var body: some View {
-        ZStack {
-            LanunColors.bg.ignoresSafeArea()
-            VStack(spacing: 12) {
-                // Header
-                HStack {
-                    Text("Nodes")
-                        .font(.title2.bold())
-                        .foregroundColor(LanunColors.textPrimary)
-                    Spacer()
-                    Button {
-                        Task { await vpn.pingAll() }
-                    } label: {
-                        Label(vpn.isTestingPings ? "Testing..." : "Test all", systemImage: "bolt.horizontal.fill")
-                            .font(.caption.bold())
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                            .lanunGlass(radius: 10)
-                            .foregroundColor(LanunColors.cyanText)
-                    }
-                    .disabled(vpn.isTestingPings)
+        GeometryReader { geo in
+            let containerWidth = min(geo.size.width, 520)
+            HStack(spacing: 0) {
+                Spacer(minLength: 0)
+                VStack(spacing: 0) {
+                    OriginalConsoleCanvas(
+                        width: containerWidth,
+                        designWidth: 653,
+                        designHeight: 371,
+                        backgroundImage: "DirectoryHeader"
+                    ) { m in
+                        let actionFontSize = max(12.0, min(15.0, 15.0 * max(0.85, m.scaleX)))
 
-                    Menu {
-                        Button("New Node") { showNewEditor = true }
-                        Button("Import from Clipboard") { vpn.importFromClipboard() }
-                        Button("Import Subscription URL") {
-                            subscriptionURL = ""
-                            showSubscriptionPrompt = true
+                        // Import hotspot (338, 122, 142, 80) — label baked into directory_header.png
+                        Menu {
+                            Button("Import from Clipboard") { vpn.importFromClipboard() }
+                            Button("Import Subscription URL") {
+                                subscriptionURL = ""
+                                showSubscriptionPrompt = true
+                            }
+                            Button("Custom Xray JSON") {
+                                customName = ""
+                                customJSONText = ""
+                                showCustomJSON = true
+                            }
+                            Button("Scan QR Code") { showScanner = true }
+                            Divider()
+                            Button("VPN DNS (\(vpn.vpnDns))") { showDnsSheet = true }
+                        } label: {
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
-                        Button("Custom Xray JSON") {
-                            customName = ""
-                            customJSONText = ""
-                            showCustomJSON = true
+                        .accessibilityLabel("Import")
+                        .consoleSlot(m, x: 338, y: 122, w: 142, h: 80)
+
+                        // + Add hotspot (483, 122, 152, 80) — label baked into directory_header.png
+                        Button {
+                            showNewEditor = true
+                        } label: {
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
-                        Button("Scan QR Code") { showScanner = true }
-                    } label: {
-                        Label("Add", systemImage: "plus")
-                            .font(.caption.bold())
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .lanunGlass(highlighted: true, radius: 10)
-                            .foregroundColor(LanunColors.cyanText)
-                    }
-                }
-                .padding(.horizontal)
-                .padding(.top, 8)
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Add node")
+                        .consoleSlot(m, x: 483, y: 122, w: 152, h: 80)
 
-                // Search + sort
-                HStack(spacing: 10) {
-                    HStack {
-                        Image(systemName: "magnifyingglass")
-                            .foregroundColor(LanunColors.textSecondary)
-                        TextField("Find a node", text: $searchText)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .foregroundColor(LanunColors.textPrimary)
-                    }
-                    .padding(10)
-                    .lanunGlass(radius: 12)
-
-                    Button {
-                        vpn.setSortByPing(!vpn.sortByPing)
-                    } label: {
-                        Text(vpn.sortByPing ? "By ping" : "Saved order")
-                            .font(.caption.bold())
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 11)
-                            .lanunGlass(highlighted: vpn.sortByPing, radius: 12)
-                            .foregroundColor(LanunColors.cyanText)
-                    }
-                }
-                .padding(.horizontal)
-
-                if displayedProfiles.isEmpty {
-                    Spacer()
-                    VStack(spacing: 8) {
-                        Image("PirateMesh")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 72, height: 84)
-                            .opacity(0.6)
-                        Text(vpn.profiles.isEmpty ? "Add or import a node" : "No matching nodes.")
-                            .foregroundColor(LanunColors.textSecondary)
-                    }
-                    Spacer()
-                } else {
-                    ScrollView {
-                        LazyVStack(spacing: 10) {
-                            ForEach(displayedProfiles) { profile in
-                                nodeRow(profile)
+                        // Search bar slot (75, 208, 545, 78)
+                        HStack(spacing: 6) {
+                            ZStack(alignment: .leading) {
+                                if searchText.isEmpty {
+                                    Text("Find a node")
+                                        .font(.system(size: actionFontSize))
+                                        .foregroundColor(LanunColors.textSecondary.opacity(0.75))
+                                        .allowsHitTesting(false)
+                                }
+                                TextField("", text: $searchText)
+                                    .font(.system(size: actionFontSize))
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .foregroundColor(LanunColors.textPrimary)
+                            }
+                            if !searchText.isEmpty {
+                                Button {
+                                    searchText = ""
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.caption)
+                                        .foregroundColor(LanunColors.textSecondary)
+                                }
+                                .buttonStyle(.plain)
                             }
                         }
-                        .padding(.horizontal)
-                        .padding(.bottom, 20)
+                        .padding(.horizontal, 6 * m.scaleX)
+                        .consoleSlot(m, x: 75, y: 208, w: 545, h: 78)
+
+                        // Test all button (28, 288, 291, 78)
+                        Button {
+                            Task { await vpn.pingAll() }
+                        } label: {
+                            Text(vpn.isTestingPings ? "Testing\u{2026}" : "Test all")
+                                .font(.system(size: actionFontSize, weight: .bold))
+                                .foregroundColor(LanunColors.textPrimary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.65)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(vpn.isTestingPings)
+                        .consoleSlot(m, x: 28, y: 288, w: 291, h: 78)
+
+                        // Saved order / By ping sort button (337, 288, 289, 78)
+                        Button {
+                            vpn.setSortByPing(!vpn.sortByPing)
+                        } label: {
+                            Text(vpn.sortByPing ? "By ping" : "Saved order")
+                                .font(.system(size: actionFontSize, weight: .bold))
+                                .foregroundColor(LanunColors.textPrimary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.65)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .consoleSlot(m, x: 337, y: 288, w: 289, h: 78)
+                    }
+
+                    if displayedProfiles.isEmpty {
+                        ScrollView(showsIndicators: false) {
+                            VStack(spacing: 12) {
+                                Text(vpn.profiles.isEmpty ? "Add or import a node to connect." : "No matching nodes.")
+                                    .font(.system(size: 14))
+                                    .foregroundColor(LanunColors.textSecondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 15)
+                                    .background(Color(red: 0x10 / 255, green: 0x19 / 255, blue: 0x27 / 255))
+                                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .stroke(Color(red: 0x29 / 255, green: 0x3C / 255, blue: 0x50 / 255), lineWidth: 1)
+                                    )
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.top, 8)
+                            .padding(.bottom, 16)
+                        }
+                    } else {
+                        ScrollView(showsIndicators: false) {
+                            LazyVStack(spacing: 6) {
+                                ForEach(displayedProfiles) { profile in
+                                    nodeRow(profile)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.top, 6)
+                            .padding(.bottom, 16)
+                        }
                     }
                 }
+                .frame(width: containerWidth, height: geo.size.height, alignment: .top)
+                Spacer(minLength: 0)
             }
         }
         .sheet(isPresented: $showNewEditor) {
@@ -156,6 +208,9 @@ struct NodesView: View {
         .sheet(isPresented: $showCustomJSON) {
             customJSONSheet
         }
+        .sheet(isPresented: $showDnsSheet) {
+            VPNDNSSettingsSheet(vpn: vpn)
+        }
         .sheet(isPresented: $showShareSheet) {
             if let text = sharePayload {
                 ActivityShareSheet(items: [text])
@@ -172,42 +227,87 @@ struct NodesView: View {
         } message: {
             Text("Enter an HTTPS subscription link containing node links or Base64 output.")
         }
+        .alert(
+            profileToDelete.map { "Remove \($0.name)?" } ?? "Remove node?",
+            isPresented: Binding(
+                get: { profileToDelete != nil },
+                set: { if !$0 { profileToDelete = nil } }
+            ),
+            presenting: profileToDelete
+        ) { target in
+            Button("Remove node", role: .destructive) {
+                vpn.deleteProfile(target)
+                profileToDelete = nil
+            }
+            Button("Cancel", role: .cancel) {
+                profileToDelete = nil
+            }
+        } message: { _ in
+            Text("This deletes the saved node from LanunVPN.")
+        }
     }
 
     private func nodeRow(_ profile: Profile) -> some View {
         let isSelected = (vpn.selectedProfile?.id == profile.id)
+        let isTesting = vpn.testingProfileIds.contains(profile.id)
         let ping = vpn.latencies[profile.id]
+        let accent = LanunColors.accent(for: profile)
 
-        return HStack(spacing: 12) {
+        return HStack(spacing: 4) {
             Button {
                 vpn.selectProfile(profile)
                 selectedTab = 0
             } label: {
-                HStack(spacing: 12) {
-                    Text(profile.flagEmoji.isEmpty ? "\u{1F310}" : profile.flagEmoji)
-                        .font(.title2)
-                    VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    let flag = profile.flagEmoji
+                    if !flag.isEmpty {
+                        Text(flag)
+                            .font(.system(size: 18))
+                            .frame(width: 32, height: 48)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(profile.name)
-                            .font(.subheadline.bold())
+                            .font(.system(size: 15, weight: .bold))
                             .foregroundColor(LanunColors.textPrimary)
                             .lineLimit(1)
                         Text(profile.typeLabel)
-                            .font(.caption)
+                            .font(.system(size: 12))
                             .foregroundColor(LanunColors.textSecondary)
                             .lineLimit(1)
                     }
-                    Spacer()
-                    if let ping {
-                        Text(ping == Latency.unavailable ? "Timeout" : "\(ping) ms")
-                            .font(.caption.bold().monospacedDigit())
-                            .foregroundColor(ping > 0 ? LanunColors.okGreen : LanunColors.warnAmber)
-                    }
+                    Spacer(minLength: 4)
                 }
+                .padding(.trailing, 4)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
+            if isSelected {
+                Text("\u{2713}")
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundColor(accent)
+                    .padding(.horizontal, 4)
+            }
+
+            Button {
+                Task { await vpn.pingProfile(profile) }
+            } label: {
+                Text(rowPingText(isTesting: isTesting, ping: ping))
+                    .font(.system(size: 11, weight: .bold).monospacedDigit())
+                    .foregroundColor(rowPingColor(isTesting: isTesting, ping: ping))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+                    .frame(width: 55, height: 48)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isTesting)
+
             Menu {
-                Button("Select") { vpn.selectProfile(profile) }
+                Button("Select") {
+                    vpn.selectProfile(profile)
+                    selectedTab = 0
+                }
                 if profile.hasTcpProbe {
                     Button("Test TCP ping") {
                         Task { await vpn.pingProfile(profile) }
@@ -216,26 +316,47 @@ struct NodesView: View {
                 if !profile.isCustom && !profile.isLinkOnly {
                     Button("Edit") { editingProfile = profile }
                 }
-                Button("Copy / Share link") {
+                Button("QR code") { qrProfile = profile }
+                Button("Share") {
                     if let link = try? profile.shareLink() {
                         UIPasteboard.general.string = link
                         sharePayload = link
                         showShareSheet = true
                     }
                 }
-                Button("QR code") { qrProfile = profile }
                 Button("Remove", role: .destructive) {
-                    vpn.deleteProfile(profile)
+                    profileToDelete = profile
                 }
             } label: {
-                Image(systemName: "ellipsis.circle")
-                    .font(.title3)
-                    .foregroundColor(LanunColors.cyanText)
-                    .padding(6)
+                Text("\u{22EE}")
+                    .font(.system(size: 22, weight: .bold))
+                    .foregroundColor(LanunColors.textSecondary)
+                    .frame(width: 44, height: 48)
+                    .contentShape(Rectangle())
             }
+            .accessibilityLabel("Actions for \(profile.name)")
         }
-        .padding(14)
-        .lanunGlass(highlighted: isSelected, radius: 14)
+        .padding(.leading, 12)
+        .padding(.trailing, 4)
+        .padding(.vertical, 6)
+        .frame(minHeight: 58)
+        .background(
+            Image(isSelected ? "DirOn" : "DirOff")
+                .resizable()
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func rowPingText(isTesting: Bool, ping: Int?) -> String {
+        if isTesting { return "\u{2026}" }
+        guard let ping else { return "Test" }
+        return ping == Latency.unavailable ? "Timeout" : "\(ping) ms"
+    }
+
+    private func rowPingColor(isTesting: Bool, ping: Int?) -> Color {
+        if isTesting { return LanunColors.cyanText }
+        guard let ping else { return LanunColors.cyan }
+        return ping > 0 ? LanunColors.okGreen : LanunColors.warnAmber
     }
 
     private var customJSONSheet: some View {

@@ -1,12 +1,1 @@
-{
-  "images": [
-    {
-      "filename": "PortholeRing.png",
-      "idiom": "universal"
-    }
-  ],
-  "info": {
-    "author": "xcode",
-    "version": 1
-  }
-}
+{"images":[{"filename":"porthole.png","idiom":"universal","scale":"1x"}],"info":{"author":"xcode","version":1}}

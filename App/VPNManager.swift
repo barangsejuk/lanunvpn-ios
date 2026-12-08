@@ -18,6 +18,8 @@ final class VPNManager: ObservableObject {
     @Published var durationText: String = "00:00:00"
     @Published var downRateText: String = "0 B/s"
     @Published var upRateText: String = "0 B/s"
+    @Published var downRateBytes: Double = 0
+    @Published var upRateBytes: Double = 0
     @Published var downTotalText: String = "0 B"
     @Published var upTotalText: String = "0 B"
     @Published var activeLatencyMs: Int?
@@ -26,6 +28,7 @@ final class VPNManager: ObservableObject {
 
     @Published var pendingSshProfile: Profile?
     @Published var isTestingPings: Bool = false
+    @Published var testingProfileIds: Set<UUID> = []
 
     private var manager: NETunnelProviderManager?
     private var statusObserver: NSObjectProtocol?
@@ -256,6 +259,8 @@ final class VPNManager: ObservableObject {
     // MARK: - Latency Probing
 
     func pingProfile(_ profile: Profile) async {
+        testingProfileIds.insert(profile.id)
+        defer { testingProfileIds.remove(profile.id) }
         guard profile.hasTcpProbe else {
             latencies[profile.id] = Latency.unavailable
             return
@@ -270,9 +275,17 @@ final class VPNManager: ObservableObject {
     func pingAll() async {
         guard !isTestingPings else { return }
         isTestingPings = true
-        defer { isTestingPings = false }
-
         let targets = profiles
+        for p in targets {
+            testingProfileIds.insert(p.id)
+        }
+        defer {
+            isTestingPings = false
+            for p in targets {
+                testingProfileIds.remove(p.id)
+            }
+        }
+
         await withTaskGroup(of: (UUID, Int).self) { group in
             for p in targets {
                 group.addTask {
@@ -282,6 +295,7 @@ final class VPNManager: ObservableObject {
                 }
             }
             for await (id, ms) in group {
+                testingProfileIds.remove(id)
                 latencies[id] = ms
                 if selectedProfileId == id {
                     activeLatencyMs = ms
@@ -387,6 +401,8 @@ final class VPNManager: ObservableObject {
             durationText = "00:00:00"
             downRateText = "0 B/s"
             upRateText = "0 B/s"
+            downRateBytes = 0
+            upRateBytes = 0
             downTotalText = "0 B"
             upTotalText = "0 B"
 
@@ -429,6 +445,8 @@ final class VPNManager: ObservableObject {
                 durationText = "00:00:00"
                 downRateText = "0 B/s"
                 upRateText = "0 B/s"
+                downRateBytes = 0
+                upRateBytes = 0
             }
         }
     }
@@ -469,8 +487,15 @@ final class VPNManager: ObservableObject {
                     let dt = max(0.5, now.timeIntervalSince(prevTime))
                     let dRx = max(0, rx - self.lastRxBytes)
                     let dTx = max(0, tx - self.lastTxBytes)
-                    self.downRateText = "\(Self.formatBytes(Double(dRx) / dt))/s"
-                    self.upRateText = "\(Self.formatBytes(Double(dTx) / dt))/s"
+                    let downBps = Double(dRx) / dt
+                    let upBps = Double(dTx) / dt
+                    self.downRateBytes = downBps
+                    self.upRateBytes = upBps
+                    self.downRateText = "\(Self.formatBytes(downBps))/s"
+                    self.upRateText = "\(Self.formatBytes(upBps))/s"
+                } else {
+                    self.downRateBytes = 0
+                    self.upRateBytes = 0
                 }
                 self.lastRxBytes = rx
                 self.lastTxBytes = tx

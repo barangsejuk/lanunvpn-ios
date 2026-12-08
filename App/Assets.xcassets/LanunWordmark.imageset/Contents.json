@@ -1,12 +1,1 @@
-{
-  "images": [
-    {
-      "filename": "LanunWordmark.png",
-      "idiom": "universal"
-    }
-  ],
-  "info": {
-    "author": "xcode",
-    "version": 1
-  }
-}
+{"images":[{"filename":"lanun_wordmark.png","idiom":"universal","scale":"1x"}],"info":{"author":"xcode","version":1}}

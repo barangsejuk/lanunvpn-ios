@@ -46,6 +46,10 @@ targets:
     platform: iOS
     sources:
       - path: App
+        excludes:
+          - Resources/hologram.glb
+      - path: App/Resources/hologram.glb
+        buildPhase: resources
       - path: Shared
     settings:
       base:
@@ -59,3 +63,5 @@ targets:
       - sdk: NetworkExtension.framework
       - sdk: AVFoundation.framework
       - sdk: CoreImage.framework
+      - sdk: SceneKit.framework
+      - sdk: QuartzCore.framework

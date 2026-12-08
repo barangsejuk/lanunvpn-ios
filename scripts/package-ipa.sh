@@ -31,6 +31,14 @@ if [ ! -d "$APP_SRC/PlugIns/LanunTunnel.appex" ]; then
   echo "ERROR: LanunTunnel.appex not embedded inside LanunVPN.app/PlugIns"
   exit 1
 fi
+if [ ! -f "$APP_SRC/hologram.glb" ]; then
+  echo "ERROR: hologram.glb not bundled inside LanunVPN.app"
+  exit 1
+fi
+if [ ! -f "$APP_SRC/Assets.car" ]; then
+  echo "ERROR: Assets.car not compiled inside LanunVPN.app"
+  exit 1
+fi
 
 echo "== Staging Payload and embedding entitlements with ldid =="
 mkdir -p build/Payload dist
@@ -39,8 +47,8 @@ cp -R "$APP_SRC" build/Payload/LanunVPN.app
 ldid -STunnel/LanunTunnel.entitlements "build/Payload/LanunVPN.app/PlugIns/LanunTunnel.appex/LanunTunnel"
 ldid -SApp/LanunVPN.entitlements "build/Payload/LanunVPN.app/LanunVPN"
 
-echo "== Creating LanunVPN-3.0.24-ios.ipa =="
-ditto -c -k --sequesterRsrc --keepParent build/Payload dist/LanunVPN-3.0.24-ios.ipa
+echo "== Creating LanunVPN-3.0.24-original-ios.ipa =="
+ditto -c -k --sequesterRsrc --keepParent build/Payload dist/LanunVPN-3.0.24-original-ios.ipa
 
-ls -lh dist/LanunVPN-3.0.24-ios.ipa
-unzip -l dist/LanunVPN-3.0.24-ios.ipa | head -n 50
+ls -lh dist/LanunVPN-3.0.24-original-ios.ipa
+unzip -l dist/LanunVPN-3.0.24-original-ios.ipa | head -n 60

@@ -9,21 +9,30 @@ struct LanunVPNApp: App {
     var body: some Scene {
         WindowGroup {
             ZStack(alignment: .top) {
-                TabView(selection: $selectedTab) {
-                    DashboardView(vpn: vpn, selectedTab: $selectedTab)
-                        .tabItem {
-                            Label("Dashboard", systemImage: "house.fill")
-                        }
-                        .tag(0)
+                LanunColors.bg.ignoresSafeArea()
 
-                    NodesView(vpn: vpn, selectedTab: $selectedTab)
-                        .tabItem {
-                            Label("Nodes", systemImage: "list.bullet.rectangle")
+                Image("DirectoryWall")
+                    .resizable(resizingMode: .tile)
+                    .opacity(0.85)
+                    .ignoresSafeArea()
+
+                GeometryReader { geo in
+                    VStack(spacing: 0) {
+                        Group {
+                            if selectedTab == 0 {
+                                DashboardView(vpn: vpn, selectedTab: $selectedTab)
+                            } else {
+                                NodesView(vpn: vpn, selectedTab: $selectedTab)
+                            }
                         }
-                        .tag(1)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                        OriginalBottomNavBar(
+                            containerWidth: min(geo.size.width, 520),
+                            selectedTab: $selectedTab
+                        )
+                    }
                 }
-                .accentColor(LanunColors.accent)
-                .preferredColorScheme(.dark)
 
                 if let msg = vpn.bannerMessage {
                     HStack {
@@ -45,6 +54,7 @@ struct LanunVPNApp: App {
                     .padding(.top, 8)
                 }
             }
+            .preferredColorScheme(.dark)
             .onOpenURL { url in
                 vpn.importLink(url.absoluteString)
             }
@@ -68,5 +78,50 @@ struct LanunVPNApp: App {
                 }
             }
         }
+    }
+}
+
+private struct OriginalBottomNavBar: View {
+    let containerWidth: CGFloat
+    @Binding var selectedTab: Int
+
+    var body: some View {
+        let navWidth = containerWidth
+        let navHeight = max(48, (navWidth * 120.0 / 653.0).rounded())
+
+        HStack(spacing: 0) {
+            Spacer(minLength: 0)
+            ZStack {
+                // ConsoleNav & ConsoleNavNodes already contain the icons and tab titles in the bitmap.
+                Image(selectedTab == 0 ? "ConsoleNav" : "ConsoleNavNodes")
+                    .resizable()
+                    .frame(width: navWidth, height: navHeight)
+
+                HStack(spacing: 0) {
+                    Button {
+                        selectedTab = 0
+                    } label: {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dashboard")
+
+                    Button {
+                        selectedTab = 1
+                    } label: {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Nodes")
+                }
+            }
+            .frame(width: navWidth, height: navHeight)
+            Spacer(minLength: 0)
+        }
+        .background(Color(red: 5 / 255, green: 11 / 255, blue: 24 / 255).ignoresSafeArea(edges: .bottom))
     }
 }
