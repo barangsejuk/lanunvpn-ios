@@ -46,13 +46,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 if profile.isSsh {
                     let hostKey = "\(profile.host.lowercased()):\(profile.port)"
                     let expectedPin = profile.sshPin.isEmpty ? (AppGroup.getSshKnownHost(for: hostKey) ?? "") : profile.sshPin
+                    let cHost = strdup(profile.host)!
+                    let cUser = strdup(profile.sshUsername)!
+                    let cPass = strdup(sshPassword)!
+                    let cPin = strdup(expectedPin)!
+                    let cProxyPass = strdup(proxyPass)!
+                    defer {
+                        free(cHost); free(cUser); free(cPass); free(cPin); free(cProxyPass)
+                    }
                     let resPtr = LanunStartSSH(
-                        profile.host,
+                        cHost,
                         Int32(profile.port),
-                        profile.sshUsername,
-                        sshPassword,
-                        expectedPin,
-                        proxyPass
+                        cUser,
+                        cPass,
+                        cPin,
+                        cProxyPass
                     )
                     guard let resPtr else {
                         throw ProfileError.message("SSH engine returned an empty response.")
@@ -77,7 +85,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     localPort = try Self.allocateLoopbackPort()
                     let xrayJSON = try LanunXrayConfig.build(profile: profile, socksPort: localPort, socksPassword: proxyPass)
                     let assetPath = AppGroup.xrayAssetsURL.path
-                    if let errPtr = LanunStartXray(xrayJSON, assetPath) {
+                    let cCfg = strdup(xrayJSON)!
+                    let cAssets = strdup(assetPath)!
+                    defer {
+                        free(cCfg); free(cAssets)
+                    }
+                    if let errPtr = LanunStartXray(cCfg, cAssets) {
                         let rawErr = String(cString: errPtr)
                         LanunFreeString(errPtr)
                         throw ProfileError.message(LanunXrayConfig.friendlyStartupError(rawErr))
@@ -178,7 +191,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private func probeCountry(port: Int, password: String, attemptsLeft: Int) {
         DispatchQueue.global(qos: .utility).async {
-            if let ptr = LanunDetectCountry(Int32(port), password) {
+            let cPass = strdup(password)!
+            let ptr = LanunDetectCountry(Int32(port), cPass)
+            free(cPass)
+            if let ptr {
                 let code = String(cString: ptr)
                 LanunFreeString(ptr)
                 if !code.isEmpty {
