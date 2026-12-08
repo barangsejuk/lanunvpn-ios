@@ -3,8 +3,27 @@ import NetworkExtension
 import Darwin
 
 final class PacketTunnelProvider: NEPacketTunnelProvider {
+    private struct UtunStatsParam {
+        var packets: UInt64
+        var bytes: UInt64
+        var errors: UInt64
+    }
+
+    private static let sysprotoControl: Int32 = 2
+    private static let utunOptIfname: Int32 = 2
+    private static let utunOptIncIfdataStatsIn: Int32 = 4
+    private static let utunOptIncIfdataStatsOut: Int32 = 5
+
     private var tunnelThread: Thread?
     private var statsTimer: DispatchSourceTimer?
+    private let telemetryQueue = DispatchQueue(label: "my.ghostroute.ios.tunnel.telemetry", qos: .utility)
+    private var telemetryReadSource: DispatchSourceRead?
+    private var activeTunFd: Int32 = -1
+    private var activeUtunName: String = ""
+    private var pushedRxPkts: UInt64 = 0
+    private var pushedRxBytes: UInt64 = 0
+    private var pushedTxPkts: UInt64 = 0
+    private var pushedTxBytes: UInt64 = 0
     private var startedAt: TimeInterval = 0
     private var exitCountry: String = ""
     private var activeNodeName: String = ""
@@ -34,6 +53,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let proxyPass = UUID().uuidString
 
         stateLock.lock()
+        activeTunFd = -1
+        activeUtunName = ""
+        pushedRxPkts = 0
+        pushedRxBytes = 0
+        pushedTxPkts = 0
+        pushedTxBytes = 0
         activeNodeName = profile.name
         isUnencryptedVless = profile.isUnencryptedVless
         exitCountry = ""
@@ -120,6 +145,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         return
                     }
 
+                    let utunName = Self.resolveUtunName(fd: tunFd)
                     let yaml = LanunXrayConfig.tunnelYAML(socksPort: localPort, socksPassword: proxyPass, isSsh: profile.isSsh)
                     let worker = Thread {
                         let bytes = Array(yaml.utf8)
@@ -132,8 +158,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
                     self.stateLock.lock()
                     self.tunnelThread = worker
+                    self.activeTunFd = tunFd
+                    self.activeUtunName = utunName
                     self.stateLock.unlock()
 
+                    self.startTelemetryServer()
                     self.startStatsTimer()
                     self.probeCountry(port: localPort, password: proxyPass, attemptsLeft: 2)
                     completionHandler(nil)
@@ -148,6 +177,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         stopStatsTimer()
+        stopTelemetryServer()
+        stateLock.lock()
+        activeTunFd = -1
+        activeUtunName = ""
+        pushedRxPkts = 0
+        pushedRxBytes = 0
+        pushedTxPkts = 0
+        pushedTxBytes = 0
+        stateLock.unlock()
         AppGroup.clearTelemetrySnapshot()
         hev_socks5_tunnel_quit()
         DispatchQueue.global(qos: .userInitiated).async {
@@ -173,6 +211,84 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let payload = captureAndPersistStats()
         let out = try? JSONSerialization.data(withJSONObject: payload, options: [])
         completionHandler?(out)
+    }
+
+    private func startTelemetryServer() {
+        stopTelemetryServer()
+        for port in AppGroup.telemetryPorts {
+            let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+            guard fd >= 0 else { continue }
+
+            var yes: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+            let flags = fcntl(fd, F_GETFL, 0)
+            if flags >= 0 {
+                _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+            }
+
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = port.bigEndian
+            addr.sin_addr = in_addr(s_addr: UInt32(0x7F00_0001).bigEndian)
+
+            let bindRc = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    Darwin.bind(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard bindRc == 0 else {
+                close(fd)
+                continue
+            }
+
+            let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: telemetryQueue)
+            source.setEventHandler { [weak self] in
+                guard let self else { return }
+                for _ in 0..<8 {
+                    var clientAddr = sockaddr_in()
+                    var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                    var reqBuf = [UInt8](repeating: 0, count: 64)
+                    let n = withUnsafeMutablePointer(to: &clientAddr) { ptr in
+                        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                            recvfrom(fd, &reqBuf, reqBuf.count, 0, saPtr, &clientLen)
+                        }
+                    }
+                    if n <= 0 {
+                        break
+                    }
+                    let payload = self.captureAndPersistStats()
+                    guard let respData = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
+                        continue
+                    }
+                    _ = respData.withUnsafeBytes { raw in
+                        withUnsafePointer(to: &clientAddr) { ptr in
+                            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                                sendto(fd, raw.baseAddress, raw.count, 0, saPtr, clientLen)
+                            }
+                        }
+                    }
+                }
+            }
+            source.setCancelHandler {
+                close(fd)
+            }
+
+            stateLock.lock()
+            telemetryReadSource = source
+            stateLock.unlock()
+            source.resume()
+            return
+        }
+    }
+
+    private func stopTelemetryServer() {
+        stateLock.lock()
+        let source = telemetryReadSource
+        telemetryReadSource = nil
+        stateLock.unlock()
+        source?.cancel()
     }
 
     private func startStatsTimer() {
@@ -203,10 +319,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         var rxBytes: Int = 0
         hev_socks5_tunnel_stats(&txPkts, &txBytes, &rxPkts, &rxBytes)
 
+        let safeTxPkts = UInt64(max(0, txPkts))
         let safeTx = UInt64(max(0, txBytes))
+        let safeRxPkts = UInt64(max(0, rxPkts))
         let safeRx = UInt64(max(0, rxBytes))
 
         stateLock.lock()
+        let dRxPkts = safeRxPkts >= pushedRxPkts ? (safeRxPkts - pushedRxPkts) : safeRxPkts
+        let dRxBytes = safeRx >= pushedRxBytes ? (safeRx - pushedRxBytes) : safeRx
+        let dTxPkts = safeTxPkts >= pushedTxPkts ? (safeTxPkts - pushedTxPkts) : safeTxPkts
+        let dTxBytes = safeTx >= pushedTxBytes ? (safeTx - pushedTxBytes) : safeTx
+        pushedRxPkts = safeRxPkts
+        pushedRxBytes = safeRx
+        pushedTxPkts = safeTxPkts
+        pushedTxBytes = safeTx
+
+        let fd = activeTunFd
+        let utunName = activeUtunName
         let country = exitCountry
         let nodeName = activeNodeName
         let detail = activeDetail
@@ -214,13 +343,29 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let unencrypted = isUnencryptedVless
         stateLock.unlock()
 
+        if fd >= 0 {
+            if dRxPkts > 0 || dRxBytes > 0 {
+                var statIn = UtunStatsParam(packets: dRxPkts, bytes: dRxBytes, errors: 0)
+                withUnsafePointer(to: &statIn) { ptr in
+                    _ = setsockopt(fd, Self.sysprotoControl, Self.utunOptIncIfdataStatsIn, ptr, socklen_t(MemoryLayout<UtunStatsParam>.size))
+                }
+            }
+            if dTxPkts > 0 || dTxBytes > 0 {
+                var statOut = UtunStatsParam(packets: dTxPkts, bytes: dTxBytes, errors: 0)
+                withUnsafePointer(to: &statOut) { ptr in
+                    _ = setsockopt(fd, Self.sysprotoControl, Self.utunOptIncIfdataStatsOut, ptr, socklen_t(MemoryLayout<UtunStatsParam>.size))
+                }
+            }
+        }
+
         let snapshot = AppGroup.TelemetrySnapshot(
             rxBytes: safeRx,
             txBytes: safeTx,
             country: country,
             detail: detail,
             startedAt: started,
-            updatedAt: Date().timeIntervalSince1970
+            updatedAt: Date().timeIntervalSince1970,
+            utunName: utunName
         )
         AppGroup.saveTelemetrySnapshot(snapshot)
 
@@ -232,8 +377,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "nodeName": nodeName,
             "detail": detail,
             "startedAt": NSNumber(value: started),
+            "utunName": utunName,
             "unencryptedVless": unencrypted
         ]
+    }
+
+    private static func resolveUtunName(fd: Int32) -> String {
+        var buf = [CChar](repeating: 0, count: 32)
+        var len = socklen_t(buf.count)
+        let rc = buf.withUnsafeMutableBufferPointer { ptr in
+            getsockopt(fd, sysprotoControl, utunOptIfname, ptr.baseAddress, &len)
+        }
+        guard rc == 0 else { return "" }
+        buf[buf.count - 1] = 0
+        return String(cString: buf)
     }
 
     private func probeCountry(port: Int, password: String, attemptsLeft: Int) {
@@ -265,10 +422,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         let ipv4 = NEIPv4Settings(addresses: ["198.18.0.1"], subnetMasks: ["255.255.255.252"])
         ipv4.includedRoutes = [NEIPv4Route.default()]
+        ipv4.excludedRoutes = [NEIPv4Route(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0")]
         settings.ipv4Settings = ipv4
 
         let ipv6 = NEIPv6Settings(addresses: ["fd00:198:18::1"], networkPrefixLengths: [126])
         ipv6.includedRoutes = [NEIPv6Route.default()]
+        ipv6.excludedRoutes = [NEIPv6Route(destinationAddress: "::1", networkPrefixLength: NSNumber(value: 128))]
         settings.ipv6Settings = ipv6
 
         let dns = NEDNSSettings(servers: [dnsServer])

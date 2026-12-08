@@ -50,6 +50,8 @@ final class VPNManager: ObservableObject {
     private var isProbingFallbackCountry: Bool = false
     private var fallbackCountryAttempts: Int = 0
     private var connectedSinceSampleCount: Int = 0
+    private var isPollingStats: Bool = false
+    private var utunBaselineOnly: Bool = false
 
     init() {
         profiles = AppGroup.loadProfiles()
@@ -368,8 +370,17 @@ final class VPNManager: ObservableObject {
                 self.activeSession = existing.connection as? NETunnelProviderSession
                 self.updateFromManager(existing)
             }
+
+            let hasConnected = managers.contains(where: { $0.connection.status == .connected })
+            if !hasConnected, let udpObj = await Self.queryLoopbackTelemetry() {
+                self.ingestProviderPayload(udpObj)
+                self.applyStatus(.connected)
+            }
         } catch {
-            // Ignored on fresh launch before first save
+            if let udpObj = await Self.queryLoopbackTelemetry() {
+                self.ingestProviderPayload(udpObj)
+                self.applyStatus(.connected)
+            }
         }
     }
 
@@ -378,6 +389,13 @@ final class VPNManager: ObservableObject {
         let mgr = managers.first(where: {
             ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == AppGroup.tunnelBundleId
         }) ?? managers.first ?? NETunnelProviderManager()
+
+        for extra in managers where extra !== mgr {
+            let st = extra.connection.status
+            if st == .disconnected || st == .invalid {
+                try? await extra.removeFromPreferences()
+            }
+        }
 
         let proto = (mgr.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
         proto.providerBundleIdentifier = AppGroup.tunnelBundleId
@@ -395,10 +413,13 @@ final class VPNManager: ObservableObject {
         mgr.isEnabled = true
 
         try await mgr.saveToPreferences()
-        try await mgr.loadFromPreferences()
-        self.manager = mgr
-        self.activeSession = mgr.connection as? NETunnelProviderSession
-        return mgr
+        let refreshed = try await NETunnelProviderManager.loadAllFromPreferences()
+        let boundMgr = refreshed.first(where: {
+            ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == AppGroup.tunnelBundleId
+        }) ?? refreshed.first ?? mgr
+        self.manager = boundMgr
+        self.activeSession = boundMgr.connection as? NETunnelProviderSession
+        return boundMgr
     }
 
     private func startVPN(profile: Profile, sshPassword: String) async {
@@ -440,6 +461,12 @@ final class VPNManager: ObservableObject {
             guard let self,
                   let conn = note.object as? NEVPNConnection else { return }
             Task { @MainActor in
+                if let currentConn = self.manager?.connection, conn !== currentConn {
+                    let st = conn.status
+                    guard st == .connected || st == .connecting || st == .reasserting else {
+                        return
+                    }
+                }
                 if let sess = conn as? NETunnelProviderSession {
                     self.activeSession = sess
                 }
@@ -511,6 +538,8 @@ final class VPNManager: ObservableObject {
         connectedSinceSampleCount = 0
         isProbingFallbackCountry = false
         fallbackCountryAttempts = 0
+        isPollingStats = false
+        utunBaselineOnly = false
         durationText = "00:00:00"
         downRateText = "0 B/s"
         upRateText = "0 B/s"
@@ -538,27 +567,58 @@ final class VPNManager: ObservableObject {
     }
 
     private func pollTunnelOnce() {
-        if let session = activeSession ?? (manager?.connection as? NETunnelProviderSession) {
+        Task { @MainActor in
+            await self.refreshTelemetry()
+        }
+    }
+
+    @MainActor
+    private func ingestProviderPayload(_ obj: [String: Any]) {
+        let rx = (obj["rxBytes"] as? NSNumber)?.uint64Value ?? UInt64(max(0, obj["rxBytes"] as? Int ?? 0))
+        let tx = (obj["txBytes"] as? NSNumber)?.uint64Value ?? UInt64(max(0, obj["txBytes"] as? Int ?? 0))
+        providerRxBytes = max(providerRxBytes, rx)
+        providerTxBytes = max(providerTxBytes, tx)
+
+        if let country = obj["country"] as? String, !country.isEmpty {
+            exitCountry = country
+        }
+        if let detail = obj["detail"] as? String, !detail.isEmpty {
+            statusDetail = detail
+        }
+        if let started = (obj["startedAt"] as? NSNumber)?.doubleValue, started > 0 {
+            tunnelStartedAt = started
+        }
+        if let uName = obj["utunName"] as? String, !uName.isEmpty {
+            if utunInterfaceName == nil || utunBaselineOnly {
+                if utunInterfaceName != uName {
+                    prevRawUtunRx = nil
+                    prevRawUtunTx = nil
+                }
+                utunInterfaceName = uName
+                utunBaselineOnly = false
+            }
+        }
+    }
+
+    @MainActor
+    private func refreshTelemetry() async {
+        guard isConnected, !isPollingStats else { return }
+        isPollingStats = true
+        defer { isPollingStats = false }
+
+        let udpObj = await Self.queryLoopbackTelemetry()
+        guard isConnected else { return }
+
+        if let udpObj {
+            ingestProviderPayload(udpObj)
+        } else if let session = activeSession ?? (manager?.connection as? NETunnelProviderSession) {
             let query = Data("status".utf8)
             try? session.sendProviderMessage(query) { [weak self] resp in
                 guard let self, let resp,
                       let obj = try? JSONSerialization.jsonObject(with: resp) as? [String: Any] else { return }
                 Task { @MainActor in
                     guard self.isConnected else { return }
-                    let rx = (obj["rxBytes"] as? NSNumber)?.uint64Value ?? UInt64(max(0, obj["rxBytes"] as? Int ?? 0))
-                    let tx = (obj["txBytes"] as? NSNumber)?.uint64Value ?? UInt64(max(0, obj["txBytes"] as? Int ?? 0))
-                    self.providerRxBytes = max(self.providerRxBytes, rx)
-                    self.providerTxBytes = max(self.providerTxBytes, tx)
-
-                    if let country = obj["country"] as? String, !country.isEmpty {
-                        self.exitCountry = country
-                    }
-                    if let detail = obj["detail"] as? String, !detail.isEmpty {
-                        self.statusDetail = detail
-                    }
-                    if let started = (obj["startedAt"] as? NSNumber)?.doubleValue, started > 0 {
-                        self.tunnelStartedAt = started
-                    }
+                    self.ingestProviderPayload(obj)
                 }
             }
         }
@@ -566,7 +626,7 @@ final class VPNManager: ObservableObject {
         let nowDate = Date()
         let nowTs = nowDate.timeIntervalSince1970
 
-        if let snap = AppGroup.loadTelemetrySnapshot(), (nowTs - snap.updatedAt) < 4.0 {
+        if let snap = AppGroup.loadTelemetrySnapshot(), (nowTs - snap.updatedAt) < 5.0 {
             providerRxBytes = max(providerRxBytes, snap.rxBytes)
             providerTxBytes = max(providerTxBytes, snap.txBytes)
             if !snap.country.isEmpty {
@@ -578,26 +638,50 @@ final class VPNManager: ObservableObject {
             if snap.startedAt > 0 {
                 tunnelStartedAt = snap.startedAt
             }
+            if !snap.utunName.isEmpty, (utunInterfaceName == nil || utunBaselineOnly) {
+                if utunInterfaceName != snap.utunName {
+                    prevRawUtunRx = nil
+                    prevRawUtunTx = nil
+                }
+                utunInterfaceName = snap.utunName
+                utunBaselineOnly = false
+            }
         }
 
         if let utun = Self.readActiveUtunBytes(preferredInterface: utunInterfaceName) {
             if utunInterfaceName == nil {
                 utunInterfaceName = utun.name
+                utunBaselineOnly = !utun.exactMatch
                 prevRawUtunRx = utun.rx
                 prevRawUtunTx = utun.tx
-                utunCumulativeRx = max(utunCumulativeRx, UInt64(utun.rx))
-                utunCumulativeTx = max(utunCumulativeTx, UInt64(utun.tx))
+                if utun.exactMatch {
+                    utunCumulativeRx = max(utunCumulativeRx, UInt64(utun.rx))
+                    utunCumulativeTx = max(utunCumulativeTx, UInt64(utun.tx))
+                } else {
+                    utunCumulativeRx = 0
+                    utunCumulativeTx = 0
+                }
             } else if utunInterfaceName != utun.name {
                 utunInterfaceName = utun.name
+                utunBaselineOnly = !utun.exactMatch
                 prevRawUtunRx = utun.rx
                 prevRawUtunTx = utun.tx
-                utunCumulativeRx &+= UInt64(utun.rx)
-                utunCumulativeTx &+= UInt64(utun.tx)
+                if utun.exactMatch {
+                    utunCumulativeRx &+= UInt64(utun.rx)
+                    utunCumulativeTx &+= UInt64(utun.tx)
+                }
             } else if let prevRx = prevRawUtunRx, let prevTx = prevRawUtunTx {
                 utunCumulativeRx &+= UInt64(utun.rx &- prevRx)
                 utunCumulativeTx &+= UInt64(utun.tx &- prevTx)
                 prevRawUtunRx = utun.rx
                 prevRawUtunTx = utun.tx
+            } else {
+                prevRawUtunRx = utun.rx
+                prevRawUtunTx = utun.tx
+                if utun.exactMatch && !utunBaselineOnly && utunCumulativeRx == 0 && utunCumulativeTx == 0 {
+                    utunCumulativeRx = UInt64(utun.rx)
+                    utunCumulativeTx = UInt64(utun.tx)
+                }
             }
         }
 
@@ -644,6 +728,60 @@ final class VPNManager: ObservableObject {
         }
     }
 
+    nonisolated private static func queryLoopbackTelemetry() async -> [String: Any]? {
+        await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+                guard fd >= 0 else {
+                    cont.resume(returning: nil)
+                    return
+                }
+                defer { close(fd) }
+
+                var rcvTv = timeval(tv_sec: 0, tv_usec: 80_000)
+                var sndTv = timeval(tv_sec: 0, tv_usec: 50_000)
+                setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcvTv, socklen_t(MemoryLayout<timeval>.size))
+                setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTv, socklen_t(MemoryLayout<timeval>.size))
+
+                let query = Data("status".utf8)
+                for port in AppGroup.telemetryPorts {
+                    var addr = sockaddr_in()
+                    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                    addr.sin_family = sa_family_t(AF_INET)
+                    addr.sin_port = port.bigEndian
+                    addr.sin_addr = in_addr(s_addr: UInt32(0x7F00_0001).bigEndian)
+                    _ = query.withUnsafeBytes { raw in
+                        withUnsafePointer(to: &addr) { ptr in
+                            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                                sendto(fd, raw.baseAddress, raw.count, 0, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                            }
+                        }
+                    }
+                }
+
+                var buf = [UInt8](repeating: 0, count: 2048)
+                var fromAddr = sockaddr_in()
+                var fromLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let n = withUnsafeMutablePointer(to: &fromAddr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                        recvfrom(fd, &buf, buf.count, 0, saPtr, &fromLen)
+                    }
+                }
+                guard n > 0 else {
+                    cont.resume(returning: nil)
+                    return
+                }
+                let data = Data(buf[0..<Int(n)])
+                guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      (obj["running"] as? Bool) == true else {
+                    cont.resume(returning: nil)
+                    return
+                }
+                cont.resume(returning: obj)
+            }
+        }
+    }
+
     private func probeExitCountryFromApp() {
         isProbingFallbackCountry = true
         fallbackCountryAttempts += 1
@@ -671,7 +809,12 @@ final class VPNManager: ObservableObject {
         }
     }
 
-    private static func readActiveUtunBytes(preferredInterface: String?) -> (name: String, rx: UInt32, tx: UInt32)? {
+    private static func utunIndex(_ name: String) -> Int {
+        guard name.hasPrefix("utun"), let idx = Int(name.dropFirst(4)) else { return -1 }
+        return idx
+    }
+
+    private static func readActiveUtunBytes(preferredInterface: String?) -> (name: String, rx: UInt32, tx: UInt32, exactMatch: Bool)? {
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddr) == 0, let head = ifaddr else { return nil }
         defer { freeifaddrs(head) }
@@ -695,17 +838,21 @@ final class VPNManager: ObservableObject {
             if family == UInt8(AF_INET) {
                 var addrIn = sockaddr_in()
                 memcpy(&addrIn, addrPtr, MemoryLayout<sockaddr_in>.size)
-                var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-                if inet_ntop(AF_INET, &addrIn.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil,
-                   String(cString: buf) == "198.18.0.1" {
+                if UInt32(bigEndian: addrIn.sin_addr.s_addr) == 0xC612_0001 {
                     matchedName = name
                 }
             } else if family == UInt8(AF_INET6) {
                 var addrIn6 = sockaddr_in6()
                 memcpy(&addrIn6, addrPtr, MemoryLayout<sockaddr_in6>.size)
-                var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
-                if inet_ntop(AF_INET6, &addrIn6.sin6_addr, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil,
-                   String(cString: buf) == "fd00:198:18::1" {
+                let isTunnelV6 = withUnsafeBytes(of: addrIn6.sin6_addr) { raw in
+                    raw.count == 16 &&
+                        raw[0] == 0xFD && raw[1] == 0x00 &&
+                        raw[2] == 0x01 && raw[3] == 0x98 &&
+                        raw[4] == 0x00 && raw[5] == 0x18 &&
+                        (6...13).allSatisfy { raw[$0] == 0 } &&
+                        raw[14] == 0x00 && raw[15] == 0x01
+                }
+                if isTunnelV6 {
                     matchedName = name
                 }
             } else if family == UInt8(AF_LINK), let rawData = interface.ifa_data {
@@ -715,11 +862,18 @@ final class VPNManager: ObservableObject {
             }
         }
 
-        guard let target = matchedName ?? preferredInterface,
-              let stats = linkStats[target] else {
-            return nil
+        if let pref = preferredInterface, let stats = linkStats[pref] {
+            return (pref, stats.rx, stats.tx, true)
         }
-        return (target, stats.rx, stats.tx)
+        if let matched = matchedName, let stats = linkStats[matched] {
+            return (matched, stats.rx, stats.tx, true)
+        }
+        if let fallback = linkStats
+            .filter({ $0.value.rx > 0 || $0.value.tx > 0 })
+            .max(by: { utunIndex($0.key) < utunIndex($1.key) }) {
+            return (fallback.key, fallback.value.rx, fallback.value.tx, false)
+        }
+        return nil
     }
 
     private static func formatBytes(_ bytes: Double) -> String {

@@ -1,6 +1,8 @@
 import Foundation
 
 enum AppGroup {
+    static let telemetryPorts: [UInt16] = [47829, 47830, 47831]
+
     struct TelemetrySnapshot: Codable, Equatable {
         let rxBytes: UInt64
         let txBytes: UInt64
@@ -8,6 +10,7 @@ enum AppGroup {
         let detail: String
         let startedAt: TimeInterval
         let updatedAt: TimeInterval
+        let utunName: String
     }
 
     private static let baseAppBundleId: String = {
@@ -55,8 +58,47 @@ enum AppGroup {
         return "\(baseAppBundleId).tunnel"
     }()
 
+    private static func provisionedAppGroups() -> [String] {
+        var urls: [URL] = []
+        if let ownProfile = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision") {
+            urls.append(ownProfile)
+        }
+        if Bundle.main.bundleURL.pathExtension == "appex" {
+            let appProfile = Bundle.main.bundleURL
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("embedded.mobileprovision")
+            urls.append(appProfile)
+        }
+
+        let plistStartMarker = Data("<plist".utf8)
+        let plistEndMarker = Data("</plist>".utf8)
+        var discovered: [String] = []
+
+        for url in urls {
+            guard let raw = try? Data(contentsOf: url),
+                  let startRange = raw.range(of: plistStartMarker),
+                  let endRange = raw.range(of: plistEndMarker, in: startRange.lowerBound..<raw.endIndex) else {
+                continue
+            }
+            let plistData = raw.subdata(in: startRange.lowerBound..<endRange.upperBound)
+            guard let plist = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any],
+                  let entitlements = plist["Entitlements"] as? [String: Any],
+                  let groups = entitlements["com.apple.security.application-groups"] as? [String] else {
+                continue
+            }
+            for group in groups where !group.isEmpty && !discovered.contains(group) {
+                discovered.append(group)
+            }
+        }
+        return discovered
+    }
+
     private static let resolvedGroupId: String = {
-        let candidates = ["group.my.ghostroute.ios", "group.\(baseAppBundleId)"]
+        var candidates = provisionedAppGroups()
+        for fallback in ["group.my.ghostroute.ios", "group.\(baseAppBundleId)"] where !candidates.contains(fallback) {
+            candidates.append(fallback)
+        }
         for candidate in candidates {
             if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: candidate) != nil {
                 return candidate
