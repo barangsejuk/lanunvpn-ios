@@ -1,9 +1,71 @@
 import Foundation
 
 enum AppGroup {
-    static let id = "group.my.ghostroute.ios"
-    static let appBundleId = "my.ghostroute.ios"
-    static let tunnelBundleId = "my.ghostroute.ios.tunnel"
+    struct TelemetrySnapshot: Codable, Equatable {
+        let rxBytes: UInt64
+        let txBytes: UInt64
+        let country: String
+        let detail: String
+        let startedAt: TimeInterval
+        let updatedAt: TimeInterval
+    }
+
+    private static let baseAppBundleId: String = {
+        let bundleId = Bundle.main.bundleIdentifier ?? "my.ghostroute.ios"
+        if Bundle.main.bundleURL.pathExtension == "appex",
+           let dotIdx = bundleId.lastIndex(of: ".") {
+            return String(bundleId[..<dotIdx])
+        }
+        return bundleId
+    }()
+
+    static var appBundleId: String { baseAppBundleId }
+
+    static let tunnelBundleId: String = {
+        if Bundle.main.bundleURL.pathExtension == "appex" {
+            return Bundle.main.bundleIdentifier ?? "\(baseAppBundleId).tunnel"
+        }
+        if let plugInsURL = Bundle.main.builtInPlugInsURL,
+           let urls = try? FileManager.default.contentsOfDirectory(
+               at: plugInsURL,
+               includingPropertiesForKeys: nil,
+               options: [.skipsHiddenFiles]
+           ) {
+            let appexURLs = urls.filter { $0.pathExtension == "appex" }
+            var fallbackId: String?
+            for url in appexURLs {
+                guard let bundle = Bundle(url: url),
+                      let bid = bundle.bundleIdentifier,
+                      !bid.isEmpty else {
+                    continue
+                }
+                if let ext = bundle.infoDictionary?["NSExtension"] as? [String: Any],
+                   let point = ext["NSExtensionPointIdentifier"] as? String,
+                   point == "com.apple.networkextension.packet-tunnel" {
+                    return bid
+                }
+                if fallbackId == nil {
+                    fallbackId = bid
+                }
+            }
+            if let fallbackId {
+                return fallbackId
+            }
+        }
+        return "\(baseAppBundleId).tunnel"
+    }()
+
+    private static let resolvedGroupId: String = {
+        let candidates = ["group.my.ghostroute.ios", "group.\(baseAppBundleId)"]
+        for candidate in candidates {
+            if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: candidate) != nil {
+                return candidate
+            }
+        }
+        return "group.my.ghostroute.ios"
+    }()
+
+    static var id: String { resolvedGroupId }
 
     private static let profilesKey = "lanun_profiles_v1"
     private static let selectedIdKey = "lanun_selected_profile_id"
@@ -12,6 +74,7 @@ enum AppGroup {
     private static let vpnDnsKey = "lanun_vpn_dns"
     private static let sshKnownHostsKey = "lanun_ssh_known_hosts"
     private static let activeProfileKey = "lanun_active_profile_json"
+    private static let telemetryKey = "lanun_telemetry_v1"
 
     static var defaults: UserDefaults {
         UserDefaults(suiteName: id) ?? .standard
@@ -95,5 +158,20 @@ enum AppGroup {
     static func loadActiveProfile() -> Profile? {
         guard let data = defaults.data(forKey: activeProfileKey) else { return nil }
         return try? JSONDecoder().decode(Profile.self, from: data)
+    }
+
+    static func saveTelemetrySnapshot(_ snapshot: TelemetrySnapshot) {
+        if let data = try? JSONEncoder().encode(snapshot) {
+            defaults.set(data, forKey: telemetryKey)
+        }
+    }
+
+    static func loadTelemetrySnapshot() -> TelemetrySnapshot? {
+        guard let data = defaults.data(forKey: telemetryKey) else { return nil }
+        return try? JSONDecoder().decode(TelemetrySnapshot.self, from: data)
+    }
+
+    static func clearTelemetrySnapshot() {
+        defaults.removeObject(forKey: telemetryKey)
     }
 }

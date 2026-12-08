@@ -4,6 +4,7 @@ import Darwin
 
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var tunnelThread: Thread?
+    private var statsTimer: DispatchSourceTimer?
     private var startedAt: TimeInterval = 0
     private var exitCountry: String = ""
     private var activeNodeName: String = ""
@@ -133,6 +134,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     self.tunnelThread = worker
                     self.stateLock.unlock()
 
+                    self.startStatsTimer()
                     self.probeCountry(port: localPort, password: proxyPass, attemptsLeft: 2)
                     completionHandler(nil)
                 }
@@ -145,6 +147,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
+        stopStatsTimer()
+        AppGroup.clearTelemetrySnapshot()
         hev_socks5_tunnel_quit()
         DispatchQueue.global(qos: .userInitiated).async {
             let deadline = Date().addingTimeInterval(2.0)
@@ -166,27 +170,70 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
+        let payload = captureAndPersistStats()
+        let out = try? JSONSerialization.data(withJSONObject: payload, options: [])
+        completionHandler?(out)
+    }
+
+    private func startStatsTimer() {
+        stopStatsTimer()
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now() + 0.5, repeating: 1.0)
+        timer.setEventHandler { [weak self] in
+            _ = self?.captureAndPersistStats()
+        }
+        stateLock.lock()
+        statsTimer = timer
+        stateLock.unlock()
+        timer.resume()
+    }
+
+    private func stopStatsTimer() {
+        stateLock.lock()
+        let timer = statsTimer
+        statsTimer = nil
+        stateLock.unlock()
+        timer?.cancel()
+    }
+
+    private func captureAndPersistStats() -> [String: Any] {
         var txPkts: Int = 0
         var txBytes: Int = 0
         var rxPkts: Int = 0
         var rxBytes: Int = 0
         hev_socks5_tunnel_stats(&txPkts, &txBytes, &rxPkts, &rxBytes)
 
+        let safeTx = UInt64(max(0, txBytes))
+        let safeRx = UInt64(max(0, rxBytes))
+
         stateLock.lock()
-        let payload: [String: Any] = [
-            "running": true,
-            "txBytes": txBytes,
-            "rxBytes": rxBytes,
-            "country": exitCountry,
-            "nodeName": activeNodeName,
-            "detail": activeDetail,
-            "startedAt": startedAt,
-            "unencryptedVless": isUnencryptedVless
-        ]
+        let country = exitCountry
+        let nodeName = activeNodeName
+        let detail = activeDetail
+        let started = startedAt
+        let unencrypted = isUnencryptedVless
         stateLock.unlock()
 
-        let out = try? JSONSerialization.data(withJSONObject: payload, options: [])
-        completionHandler?(out)
+        let snapshot = AppGroup.TelemetrySnapshot(
+            rxBytes: safeRx,
+            txBytes: safeTx,
+            country: country,
+            detail: detail,
+            startedAt: started,
+            updatedAt: Date().timeIntervalSince1970
+        )
+        AppGroup.saveTelemetrySnapshot(snapshot)
+
+        return [
+            "running": true,
+            "txBytes": NSNumber(value: safeTx),
+            "rxBytes": NSNumber(value: safeRx),
+            "country": country,
+            "nodeName": nodeName,
+            "detail": detail,
+            "startedAt": NSNumber(value: started),
+            "unencryptedVless": unencrypted
+        ]
     }
 
     private func probeCountry(port: Int, password: String, attemptsLeft: Int) {
