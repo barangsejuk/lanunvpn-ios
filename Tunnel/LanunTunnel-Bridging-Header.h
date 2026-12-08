@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
-#include "liblanuncore.h"
-#include "hev-main.h"
+#include "LanunCore/liblanuncore.h"
+#include "HevSocks5Tunnel/hev-main.h"
 
 #endif

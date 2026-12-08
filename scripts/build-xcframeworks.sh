@@ -77,13 +77,9 @@ CGO_CXXFLAGS="$FLAGS" \
 CGO_LDFLAGS="$FLAGS" \
 go build -trimpath -ldflags="-s -w -buildid=" -buildmode=c-archive -o "$BUILD_DIR/lanuncore-ios/liblanuncore.a" .
 
-cp "$BUILD_DIR/lanuncore-ios/liblanuncore.h" "$BUILD_DIR/lanuncore-headers/liblanuncore.h"
-cat > "$BUILD_DIR/lanuncore-headers/module.modulemap" <<'EOF'
-module LanunCore {
-    header "liblanuncore.h"
-    export *
-}
-EOF
+rm -rf "$BUILD_DIR/lanuncore-headers"
+mkdir -p "$BUILD_DIR/lanuncore-headers/LanunCore"
+cp "$BUILD_DIR/lanuncore-ios/liblanuncore.h" "$BUILD_DIR/lanuncore-headers/LanunCore/liblanuncore.h"
 
 rm -rf "$FRAMEWORKS_DIR/LanunCore.xcframework"
 xcodebuild -create-xcframework \
@@ -113,17 +109,9 @@ libtool -static -o "$BUILD_DIR/hev-ios/libhev-socks5-tunnel.a" \
   third-part/yaml/bin/libyaml.a \
   third-part/hev-task-system/bin/libhev-task-system.a
 
-cp src/hev-main.h "$BUILD_DIR/hev-headers/hev-main.h"
-if [ -f module.modulemap ]; then
-  cp module.modulemap "$BUILD_DIR/hev-headers/module.modulemap"
-else
-  cat > "$BUILD_DIR/hev-headers/module.modulemap" <<'EOF'
-module HevSocks5Tunnel {
-    header "hev-main.h"
-    export *
-}
-EOF
-fi
+rm -rf "$BUILD_DIR/hev-headers"
+mkdir -p "$BUILD_DIR/hev-headers/HevSocks5Tunnel"
+cp src/hev-main.h "$BUILD_DIR/hev-headers/HevSocks5Tunnel/hev-main.h"
 
 rm -rf "$FRAMEWORKS_DIR/HevSocks5Tunnel.xcframework"
 xcodebuild -create-xcframework \
