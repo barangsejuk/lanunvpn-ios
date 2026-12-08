@@ -1,0 +1,61 @@
+name: LanunVPN
+options:
+  bundleIdPrefix: my.ghostroute
+  deploymentTarget:
+    iOS: "15.0"
+settings:
+  base:
+    IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    MARKETING_VERSION: "3.0.24"
+    CURRENT_PROJECT_VERSION: "34"
+    SWIFT_VERSION: "5.0"
+    ENABLE_BITCODE: NO
+    DEAD_CODE_STRIPPING: YES
+    TARGETED_DEVICE_FAMILY: "1,2"
+targets:
+  LanunTunnel:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Tunnel
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: my.ghostroute.ios.tunnel
+        INFOPLIST_FILE: Tunnel/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Tunnel/LanunTunnel.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: Tunnel/LanunTunnel-Bridging-Header.h
+        APPLICATION_EXTENSION_API_ONLY: YES
+        HEADER_SEARCH_PATHS:
+          - $(inherited)
+          - $(SRCROOT)/Frameworks/LanunCore.xcframework/ios-arm64/Headers
+          - $(SRCROOT)/Frameworks/HevSocks5Tunnel.xcframework/ios-arm64/Headers
+    dependencies:
+      - framework: Frameworks/LanunCore.xcframework
+        embed: false
+      - framework: Frameworks/HevSocks5Tunnel.xcframework
+        embed: false
+      - sdk: NetworkExtension.framework
+      - sdk: CoreFoundation.framework
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+      - sdk: libresolv.tbd
+
+  LanunVPN:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: my.ghostroute.ios
+        INFOPLIST_FILE: App/Info.plist
+        CODE_SIGN_ENTITLEMENTS: App/LanunVPN.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    dependencies:
+      - target: LanunTunnel
+        embed: true
+      - sdk: NetworkExtension.framework
+      - sdk: AVFoundation.framework
+      - sdk: CoreImage.framework

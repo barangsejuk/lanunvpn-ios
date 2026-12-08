@@ -1,0 +1,19 @@
+Xray-core v26.11.9
+https://github.com/XTLS/Xray-core/tree/v26.11.9
+https://github.com/XTLS/Xray-core/releases/tag/v26.11.9
+The application builds Android executables from this release with the
+patches/xray-vless-legacy.patch file in the LanunVPN source distribution.
+
+JSch v2.28.0
+https://github.com/mwiede/jsch/tree/jsch-2.28.0
+
+hev-socks5-tunnel 2.14.4
+https://github.com/heiher/hev-socks5-tunnel/tree/2.14.4
+The application replaces the JNI bindings and adds a callback for tunnel startup.
+The upstream git tree references its dependency revisions.
+
+Bouncy Castle Java v1.83
+https://github.com/bcgit/bc-java/tree/r1rv83
+
+ZXing Core 3.5.3 (Apache License 2.0)
+https://github.com/zxing/zxing/tree/zxing-3.5.3

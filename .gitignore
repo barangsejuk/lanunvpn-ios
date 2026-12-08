@@ -1,0 +1,7 @@
+build/
+dist/
+Frameworks/
+*.xcodeproj/
+DerivedData/
+.DS_Store
+core/go.sum

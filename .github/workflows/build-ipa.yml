@@ -1,0 +1,40 @@
+name: Build LanunVPN iOS IPA
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen and ldid
+        run: |
+          brew install xcodegen ldid
+
+      - name: Build LanunCore and HevSocks5Tunnel XCFrameworks
+        run: |
+          chmod +x scripts/build-xcframeworks.sh scripts/package-ipa.sh
+          bash scripts/build-xcframeworks.sh
+
+      - name: Build and package IPA
+        run: |
+          bash scripts/package-ipa.sh
+
+      - name: Verify Mach-O and entitlements
+        run: |
+          file build/Payload/LanunVPN.app/LanunVPN
+          file build/Payload/LanunVPN.app/PlugIns/LanunTunnel.appex/LanunTunnel
+          ldid -e build/Payload/LanunVPN.app/LanunVPN
+          ldid -e build/Payload/LanunVPN.app/PlugIns/LanunTunnel.appex/LanunTunnel
+
+      - name: Upload LanunVPN iOS IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: LanunVPN-3.0.24-ios-ipa
+          path: dist/LanunVPN-3.0.24-ios.ipa
+          if-no-files-found: error

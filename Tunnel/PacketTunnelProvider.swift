@@ -1,0 +1,303 @@
+import Foundation
+import NetworkExtension
+import Darwin
+
+final class PacketTunnelProvider: NEPacketTunnelProvider {
+    private var tunnelThread: Thread?
+    private var startedAt: TimeInterval = 0
+    private var exitCountry: String = ""
+    private var activeNodeName: String = ""
+    private var activeDetail: String = ""
+    private var isUnencryptedVless: Bool = false
+    private let stateLock = NSLock()
+
+    override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
+        let config = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration ?? [:]
+
+        let profile: Profile
+        if let json = options?["profileJSON"] as? String ?? config["profileJSON"] as? String,
+           let data = json.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode(Profile.self, from: data) {
+            profile = decoded
+        } else if let saved = AppGroup.loadActiveProfile() {
+            profile = saved
+        } else {
+            completionHandler(NSError(domain: "my.ghostroute.ios.tunnel", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "No active VPN node was selected."
+            ]))
+            return
+        }
+
+        let sshPassword = (options?["sshPassword"] as? String) ?? (config["sshPassword"] as? String) ?? ""
+        let vpnDns = ((options?["vpnDns"] as? String) ?? (config["vpnDns"] as? String)) ?? AppGroup.vpnDns
+        let proxyPass = UUID().uuidString
+
+        stateLock.lock()
+        activeNodeName = profile.name
+        isUnencryptedVless = profile.isUnencryptedVless
+        exitCountry = ""
+        startedAt = Date().timeIntervalSince1970
+        activeDetail = profile.isSsh ? "SSH tunnel running \u{00B7} TCP" : "VPN tunnel running"
+        stateLock.unlock()
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let localPort: Int
+                if profile.isSsh {
+                    let hostKey = "\(profile.host.lowercased()):\(profile.port)"
+                    let expectedPin = profile.sshPin.isEmpty ? (AppGroup.getSshKnownHost(for: hostKey) ?? "") : profile.sshPin
+                    let resPtr = LanunStartSSH(
+                        profile.host,
+                        Int32(profile.port),
+                        profile.sshUsername,
+                        sshPassword,
+                        expectedPin,
+                        proxyPass
+                    )
+                    guard let resPtr else {
+                        throw ProfileError.message("SSH engine returned an empty response.")
+                    }
+                    let jsonStr = String(cString: resPtr)
+                    LanunFreeString(resPtr)
+                    guard let data = jsonStr.data(using: .utf8),
+                          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                        throw ProfileError.message("SSH startup returned invalid state.")
+                    }
+                    if let errMsg = obj["error"] as? String, !errMsg.isEmpty {
+                        throw ProfileError.message(errMsg)
+                    }
+                    guard let p = obj["port"] as? Int, p > 0 else {
+                        throw ProfileError.message("SSH local proxy port was unavailable.")
+                    }
+                    if let fp = obj["fingerprint"] as? String, !fp.isEmpty, expectedPin.isEmpty {
+                        AppGroup.saveSshKnownHost(fp, for: hostKey)
+                    }
+                    localPort = p
+                } else {
+                    localPort = try Self.allocateLoopbackPort()
+                    let xrayJSON = try LanunXrayConfig.build(profile: profile, socksPort: localPort, socksPassword: proxyPass)
+                    let assetPath = AppGroup.xrayAssetsURL.path
+                    if let errPtr = LanunStartXray(xrayJSON, assetPath) {
+                        let rawErr = String(cString: errPtr)
+                        LanunFreeString(errPtr)
+                        throw ProfileError.message(LanunXrayConfig.friendlyStartupError(rawErr))
+                    }
+                    guard Self.waitForLocalProxy(port: localPort, password: proxyPass, timeoutSeconds: 5.0) else {
+                        LanunStopXray()
+                        throw ProfileError.message("Xray started but its local VPN listener did not become ready.")
+                    }
+                }
+
+                let settings = Self.buildNetworkSettings(dnsServer: profile.isSsh ? "198.18.0.2" : vpnDns)
+                self.setTunnelNetworkSettings(settings) { err in
+                    if let err {
+                        LanunStopXray()
+                        LanunStopSSH()
+                        completionHandler(err)
+                        return
+                    }
+
+                    guard let tunFd = TunFdFinder.findUtunFileDescriptor(packetFlow: self.packetFlow) else {
+                        LanunStopXray()
+                        LanunStopSSH()
+                        completionHandler(NSError(domain: "my.ghostroute.ios.tunnel", code: 2, userInfo: [
+                            NSLocalizedDescriptionKey: "Could not locate iOS utun file descriptor."
+                        ]))
+                        return
+                    }
+
+                    let yaml = LanunXrayConfig.tunnelYAML(socksPort: localPort, socksPassword: proxyPass, isSsh: profile.isSsh)
+                    let worker = Thread {
+                        let bytes = Array(yaml.utf8)
+                        _ = bytes.withUnsafeBufferPointer { buf in
+                            hev_socks5_tunnel_main_from_str(buf.baseAddress, UInt32(buf.count), tunFd)
+                        }
+                    }
+                    worker.name = "LanunVPN-HevTunnel"
+                    worker.start()
+
+                    self.stateLock.lock()
+                    self.tunnelThread = worker
+                    self.stateLock.unlock()
+
+                    self.probeCountry(port: localPort, password: proxyPass, attemptsLeft: 2)
+                    completionHandler(nil)
+                }
+            } catch {
+                LanunStopXray()
+                LanunStopSSH()
+                completionHandler(error)
+            }
+        }
+    }
+
+    override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
+        hev_socks5_tunnel_quit()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let deadline = Date().addingTimeInterval(2.0)
+            while Date() < deadline {
+                self.stateLock.lock()
+                let alive = self.tunnelThread?.isExecuting ?? false
+                self.stateLock.unlock()
+                if !alive { break }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            LanunStopXray()
+            LanunStopSSH()
+            self.stateLock.lock()
+            self.tunnelThread = nil
+            self.exitCountry = ""
+            self.stateLock.unlock()
+            completionHandler()
+        }
+    }
+
+    override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
+        var txPkts: Int = 0
+        var txBytes: Int = 0
+        var rxPkts: Int = 0
+        var rxBytes: Int = 0
+        hev_socks5_tunnel_stats(&txPkts, &txBytes, &rxPkts, &rxBytes)
+
+        stateLock.lock()
+        let payload: [String: Any] = [
+            "running": true,
+            "txBytes": txBytes,
+            "rxBytes": rxBytes,
+            "country": exitCountry,
+            "nodeName": activeNodeName,
+            "detail": activeDetail,
+            "startedAt": startedAt,
+            "unencryptedVless": isUnencryptedVless
+        ]
+        stateLock.unlock()
+
+        let out = try? JSONSerialization.data(withJSONObject: payload, options: [])
+        completionHandler?(out)
+    }
+
+    private func probeCountry(port: Int, password: String, attemptsLeft: Int) {
+        DispatchQueue.global(qos: .utility).async {
+            if let ptr = LanunDetectCountry(Int32(port), password) {
+                let code = String(cString: ptr)
+                LanunFreeString(ptr)
+                if !code.isEmpty {
+                    self.stateLock.lock()
+                    self.exitCountry = code
+                    self.stateLock.unlock()
+                    return
+                }
+            }
+            if attemptsLeft > 0 {
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3.0) {
+                    self.probeCountry(port: port, password: password, attemptsLeft: attemptsLeft - 1)
+                }
+            }
+        }
+    }
+
+    private static func buildNetworkSettings(dnsServer: String) -> NEPacketTunnelNetworkSettings {
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "198.18.0.1")
+        settings.mtu = 1500
+
+        let ipv4 = NEIPv4Settings(addresses: ["198.18.0.1"], subnetMasks: ["255.255.255.252"])
+        ipv4.includedRoutes = [NEIPv4Route.default()]
+        settings.ipv4Settings = ipv4
+
+        let ipv6 = NEIPv6Settings(addresses: ["fd00:198:18::1"], networkPrefixLengths: [126])
+        ipv6.includedRoutes = [NEIPv6Route.default()]
+        settings.ipv6Settings = ipv6
+
+        let dns = NEDNSSettings(servers: [dnsServer])
+        dns.matchDomains = [""]
+        settings.dnsSettings = dns
+        return settings
+    }
+
+    private static func allocateLoopbackPort() throws -> Int {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw ProfileError.message("Failed to allocate local loopback socket.")
+        }
+        defer { close(fd) }
+
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        let bindRc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.bind(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRc == 0 else {
+            throw ProfileError.message("Failed to bind local loopback port.")
+        }
+
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameRc = withUnsafeMutablePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                getsockname(fd, saPtr, &len)
+            }
+        }
+        guard nameRc == 0 else {
+            throw ProfileError.message("Failed to read assigned local port.")
+        }
+        return Int(UInt16(bigEndian: addr.sin_port))
+    }
+
+    private static func waitForLocalProxy(port: Int, password: String, timeoutSeconds: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            if checkSocksAuth(port: port, password: password) {
+                return true
+            }
+            Thread.sleep(forTimeInterval: 0.08)
+        }
+        return false
+    }
+
+    private static func checkSocksAuth(port: Int, password: String) -> Bool {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+
+        var tv = timeval(tv_sec: 0, tv_usec: 400_000)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = UInt16(port).bigEndian
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.connect(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard rc == 0 else { return false }
+
+        let greet: [UInt8] = [0x05, 0x01, 0x02]
+        guard greet.withUnsafeBytes({ send(fd, $0.baseAddress, $0.count, 0) }) == 3 else { return false }
+        var resp: [UInt8] = [0, 0]
+        guard recv(fd, &resp, 2, 0) == 2, resp[0] == 0x05, resp[1] == 0x02 else { return false }
+
+        let userBytes = Array("lanun".utf8)
+        let passBytes = Array(password.utf8)
+        var authPkt: [UInt8] = [0x01, UInt8(userBytes.count)]
+        authPkt.append(contentsOf: userBytes)
+        authPkt.append(UInt8(passBytes.count))
+        authPkt.append(contentsOf: passBytes)
+        guard authPkt.withUnsafeBytes({ send(fd, $0.baseAddress, $0.count, 0) }) == authPkt.count else { return false }
+        var authResp: [UInt8] = [0, 0]
+        guard recv(fd, &authResp, 2, 0) == 2 else { return false }
+        return authResp[0] == 0x01 && authResp[1] == 0x00
+    }
+}
