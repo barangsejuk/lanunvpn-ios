@@ -465,7 +465,18 @@ func TestHotspotPeerAllowlistAndMultiProtocolProxy(t *testing.T) {
 			}
 			go func(conn net.Conn) {
 				defer conn.Close()
-				_, _ = io.Copy(conn, conn)
+				buf := make([]byte, 4096)
+				for {
+					n, err := conn.Read(buf)
+					if n > 0 {
+						if err := writeAll(conn, buf[:n]); err != nil {
+							return
+						}
+					}
+					if err != nil {
+						return
+					}
+				}
 			}(c)
 		}
 	}()

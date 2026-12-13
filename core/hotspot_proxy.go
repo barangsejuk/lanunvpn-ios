@@ -757,7 +757,8 @@ func (s *hotspotServer) handleHTTPConn(clientConn net.Conn, _ string) {
 	req.Header.Del("Proxy-Connection")
 	req.Header.Del("Proxy-Authorization")
 	if !strings.Contains(strings.ToLower(req.Header.Get("Connection")), "upgrade") {
-		req.Header.Set("Connection", "close")
+		req.Close = true
+		req.Header.Del("Connection")
 	}
 
 	if err := req.Write(upConn); err != nil {
@@ -1259,7 +1260,7 @@ func flushBuffered(br *bufio.Reader, dst io.Writer) error {
 }
 
 func relayBiDir(a, b net.Conn) {
-	relayBiDirRW(a, a, b, b)
+	relayBiDirRW(a, a, b, a)
 }
 
 func relayBiDirRW(aReader io.Reader, aCloser net.Conn, bCloser net.Conn, aWriter io.Writer) {
