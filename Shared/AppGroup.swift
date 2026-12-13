@@ -117,6 +117,13 @@ enum AppGroup {
     private static let sshKnownHostsKey = "lanun_ssh_known_hosts"
     private static let activeProfileKey = "lanun_active_profile_json"
     private static let telemetryKey = "lanun_telemetry_v1"
+    private static let autoSwitchEnabledKey = "lanun_auto_switch_enabled"
+    private static let fallbackProfileIdsKey = "lanun_fallback_profile_ids"
+    private static let fallbackTriedIdsKey = "lanun_fallback_tried_ids"
+    private static let hotspotBindIPKey = "lanun_hotspot_bind_ip"
+    private static let hotspotBindDeviceKey = "lanun_hotspot_bind_device"
+    private static let hotspotStoppedKey = "lanun_hotspot_stopped_here"
+    private static let hotspotStatusKey = "lanun_hotspot_status_v1"
 
     static var defaults: UserDefaults {
         UserDefaults(suiteName: id) ?? .standard
@@ -215,5 +222,53 @@ enum AppGroup {
 
     static func clearTelemetrySnapshot() {
         defaults.removeObject(forKey: telemetryKey)
+    }
+
+    static var autoSwitchEnabled: Bool {
+        get { defaults.bool(forKey: autoSwitchEnabledKey) }
+        set { defaults.set(newValue, forKey: autoSwitchEnabledKey) }
+    }
+
+    static var fallbackProfileIds: [UUID] {
+        get {
+            let list = defaults.stringArray(forKey: fallbackProfileIdsKey) ?? []
+            return list.compactMap(UUID.init(uuidString:))
+        }
+        set {
+            defaults.set(newValue.map(\.uuidString), forKey: fallbackProfileIdsKey)
+        }
+    }
+
+    static var fallbackTriedIds: [UUID] {
+        get {
+            let list = defaults.stringArray(forKey: fallbackTriedIdsKey) ?? []
+            return list.compactMap(UUID.init(uuidString:))
+        }
+        set {
+            defaults.set(newValue.map(\.uuidString), forKey: fallbackTriedIdsKey)
+        }
+    }
+
+    static var hotspotBindIP: String {
+        get { defaults.string(forKey: hotspotBindIPKey) ?? "" }
+        set { defaults.set(newValue, forKey: hotspotBindIPKey) }
+    }
+
+    static var hotspotBindDevice: String {
+        get { defaults.string(forKey: hotspotBindDeviceKey) ?? "" }
+        set { defaults.set(newValue, forKey: hotspotBindDeviceKey) }
+    }
+
+    static var hotspotStoppedHere: Bool {
+        get { defaults.bool(forKey: hotspotStoppedKey) }
+        set { defaults.set(newValue, forKey: hotspotStoppedKey) }
+    }
+
+    static func saveHotspotStatusJSON(_ rawJSON: String) {
+        defaults.set(rawJSON, forKey: hotspotStatusKey)
+    }
+
+    static func loadHotspotStatusJSON() -> String {
+        defaults.string(forKey: hotspotStatusKey) ?? ""
     }
 }

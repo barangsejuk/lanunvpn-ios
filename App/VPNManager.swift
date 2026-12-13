@@ -31,8 +31,25 @@ final class VPNManager: ObservableObject {
     @Published var isTestingPings: Bool = false
     @Published var testingProfileIds: Set<UUID> = []
 
+    @Published var autoSwitchEnabled: Bool = false
+    @Published var fallbackProfileIds: [UUID] = []
+    @Published var fallbackTriedIds: [UUID] = []
+
+    @Published var hotspotActive: Bool = false
+    @Published var hotspotPending: Bool = false
+    @Published var hotspotDetecting: Bool = false
+    @Published var hotspotOptions: [HotspotInterfaceOption] = []
+    @Published var hotspotBindIP: String = ""
+    @Published var hotspotBindDevice: String = ""
+    @Published var hotspotPassword: String = ""
+    @Published var hotspotClients: [String] = []
+    @Published var hotspotStatusText: String = "Turn on Personal Hotspot on this iPhone and connect the VPN."
+
     private var manager: NETunnelProviderManager?
     private var activeSession: NETunnelProviderSession?
+    var providerSession: NETunnelProviderSession? {
+        activeSession ?? (manager?.connection as? NETunnelProviderSession)
+    }
     private var statusObserver: NSObjectProtocol?
     private var foregroundObserver: NSObjectProtocol?
     private var pollTimer: Timer?
@@ -59,6 +76,9 @@ final class VPNManager: ObservableObject {
         recentProfileIds = AppGroup.recentProfileIds
         sortByPing = AppGroup.sortByPing
         vpnDns = AppGroup.vpnDns
+        autoSwitchEnabled = AppGroup.autoSwitchEnabled
+        fallbackProfileIds = AppGroup.fallbackProfileIds
+        fallbackTriedIds = AppGroup.fallbackTriedIds
         if selectedProfileId == nil || !profiles.contains(where: { $0.id == selectedProfileId }) {
             selectedProfileId = profiles.first?.id
         }
@@ -139,6 +159,7 @@ final class VPNManager: ObservableObject {
             AppGroup.selectedProfileId = profile.id
         }
         AppGroup.saveProfiles(profiles)
+        pruneFallbackProfiles()
     }
 
     func deleteProfile(_ profile: Profile) {
@@ -155,6 +176,7 @@ final class VPNManager: ObservableObject {
         }
         AppGroup.recentProfileIds = recentProfileIds
         AppGroup.saveProfiles(profiles)
+        pruneFallbackProfiles()
     }
 
     func setSortByPing(_ enabled: Bool) {
@@ -181,6 +203,19 @@ final class VPNManager: ObservableObject {
     func importLink(_ raw: String) {
         do {
             let parsed = try Profile.parse(raw)
+            if parsed.name == "LanunVPN-Hotspot" && parsed.protocolType == "shadowsocks" {
+                let oldId = profiles.first(where: { $0.name == "LanunVPN-Hotspot" && $0.protocolType == "shadowsocks" })?.id
+                saveProfile(parsed, replacing: oldId)
+                if !isConnected && !isBusy {
+                    showBanner("Connecting to hotspot...")
+                    Task {
+                        await startVPN(profile: parsed, sshPassword: "")
+                    }
+                } else {
+                    showBanner("Hotspot node updated. Reconnect to switch to it.")
+                }
+                return
+            }
             if profiles.contains(where: { $0.canonicalSignature == parsed.canonicalSignature }) {
                 showBanner("Those nodes are already saved.")
                 return
@@ -439,6 +474,8 @@ final class VPNManager: ObservableObject {
             ]
 
             resetSessionTelemetry()
+            fallbackTriedIds = []
+            AppGroup.fallbackTriedIds = []
             tunnelStartedAt = Date().timeIntervalSince1970
             exitCountry = ""
             AppGroup.clearTelemetrySnapshot()
@@ -519,6 +556,14 @@ final class VPNManager: ObservableObject {
                 statusDetail = ""
                 exitCountry = ""
                 tunnelStartedAt = 0
+                hotspotActive = false
+                hotspotPending = false
+                hotspotBindIP = ""
+                hotspotBindDevice = ""
+                hotspotPassword = ""
+                hotspotClients = []
+                fallbackTriedIds = []
+                AppGroup.saveHotspotStatusJSON("")
                 resetSessionTelemetry()
             }
         }
@@ -598,6 +643,7 @@ final class VPNManager: ObservableObject {
                 utunBaselineOnly = false
             }
         }
+        syncAutoSwitchFromTunnelPayload(obj)
     }
 
     @MainActor

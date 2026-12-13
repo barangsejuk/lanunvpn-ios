@@ -427,7 +427,9 @@ struct Profile: Identifiable, Codable, Equatable, Hashable {
         guard let comps = URLComponents(string: link) else {
             throw ProfileError.message("Invalid \(scheme.uppercased()) link.")
         }
-        let params = queryDict(from: comps)
+        var params = queryDict(from: comps)
+        let transportRaw = params["type"] ?? "tcp"
+        CustomPayload.normalizeQueryParams(&params, scheme: scheme, transport: transportRaw)
         let host = unbracket(comps.host)
         let port = comps.port ?? 0
         let userInfo = comps.user ?? ""
@@ -463,6 +465,16 @@ struct Profile: Identifiable, Codable, Equatable, Hashable {
         let secDefault = isVless ? "none" : "tls"
         let security = orEmpty(params["security"], secDefault)
         let streamObj = try buildStreamSettings(transport: transport, security: security, params: params)
+        if isVless && CustomPayload.isSupportedTransport(transport) {
+            let pathValue = params["path"] ?? ""
+            try CustomPayload.validate(
+                transport: transport,
+                security: security,
+                tlsSettings: streamObj["tlsSettings"] as? [String: Any],
+                host: params["host"] ?? "",
+                path: pathValue
+            )
+        }
 
         let settingsObj: [String: Any] = isVless ? ["vnext": [serverObj]] : ["servers": [serverObj]]
         let nodeObj: [String: Any] = [
@@ -859,6 +871,16 @@ struct Profile: Identifiable, Codable, Equatable, Hashable {
             "pqv": fields.pqv.trimmingCharacters(in: .whitespacesAndNewlines)
         ]
         let streamObj = try buildStreamSettings(transport: transport, security: security, params: streamParams)
+        if proto == "vless" && CustomPayload.isSupportedTransport(transport) {
+            let pathValue = streamParams["path"] ?? ""
+            try CustomPayload.validate(
+                transport: transport,
+                security: security,
+                tlsSettings: streamObj["tlsSettings"] as? [String: Any],
+                host: streamParams["host"] ?? "",
+                path: pathValue
+            )
+        }
         let settingsKey = isVlessOrVmess ? "vnext" : "servers"
         let nodeObj: [String: Any] = [
             "protocol": proto,

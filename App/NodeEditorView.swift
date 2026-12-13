@@ -10,13 +10,21 @@ struct NodeEditorView: View {
     @State private var showImportAlert: Bool = false
     @State private var showAdvanced: Bool
     @State private var revealSecret: Bool = false
+    @State private var customPayloadMode: Bool
+    @State private var stashedStandardPath: String
+    @State private var stashedCustomPayload: String
     @State private var errorMessage: String?
 
     init(existingProfile: Profile?, onSave: @escaping (Profile, UUID?) -> Void) {
         self.existingProfile = existingProfile
         self.onSave = onSave
         let initial = existingProfile?.editorFields() ?? EditorFields()
+        let initialIsCustom = CustomPayload.isSupported(protocol: initial.protocolType, transport: initial.transport)
+            && CustomPayload.isCustom(initial.path)
         _fields = State(initialValue: initial)
+        _customPayloadMode = State(initialValue: initialIsCustom)
+        _stashedStandardPath = State(initialValue: initialIsCustom ? "/" : initial.path)
+        _stashedCustomPayload = State(initialValue: initialIsCustom ? initial.path : "")
         let hasAdvancedValues = !initial.sni.isEmpty
             || !initial.fp.isEmpty
             || !initial.alpn.isEmpty
@@ -198,6 +206,12 @@ struct NodeEditorView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .onChange(of: fields.transport) { _ in
+            syncPayloadModeForProtocolOrTransport()
+        }
+        .onChange(of: fields.protocolType) { _ in
+            syncPayloadModeForProtocolOrTransport()
+        }
         .alert("Import Link", isPresented: $showImportAlert) {
             TextField("Paste a node link", text: $importInput)
                 .textInputAutocapitalization(.never)
@@ -287,7 +301,11 @@ struct NodeEditorView: View {
                         .foregroundColor(LanunColors.cyanText)
                         .padding(.top, 4)
                     labeledField("HTTP host", placeholder: "Optional", text: $fields.httpHost)
-                    labeledField("Path", placeholder: "/", text: $fields.path)
+                    if CustomPayload.isSupported(protocol: fields.protocolType, transport: fields.transport) {
+                        payloadEditorSection
+                    } else {
+                        labeledField("Path", placeholder: "/", text: $fields.path)
+                    }
                     if fields.transport == "xhttp" {
                         choiceField(
                             title: "XHTTP mode",
@@ -464,8 +482,109 @@ struct NodeEditorView: View {
                 return
             }
             fields = parsed.editorFields()
+            let parsedIsCustom = CustomPayload.isSupported(protocol: fields.protocolType, transport: fields.transport)
+                && CustomPayload.isCustom(fields.path)
+            customPayloadMode = parsedIsCustom
+            if parsedIsCustom {
+                stashedCustomPayload = fields.path
+                stashedStandardPath = "/"
+            } else {
+                stashedStandardPath = fields.path
+                stashedCustomPayload = ""
+            }
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    private func syncPayloadModeForProtocolOrTransport() {
+        let supported = CustomPayload.isSupported(protocol: fields.protocolType, transport: fields.transport)
+        if !supported && customPayloadMode {
+            stashedCustomPayload = fields.path
+            fields.path = stashedStandardPath.isEmpty ? "/" : stashedStandardPath
+            customPayloadMode = false
+        } else if supported && CustomPayload.isCustom(fields.path) {
+            customPayloadMode = true
+        }
+    }
+
+    private var payloadEditorSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Text(customPayloadMode ? "Custom payload mode" : "Standard mode")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(LanunColors.textSecondary)
+                Spacer(minLength: 8)
+                Toggle(
+                    "Custom mode",
+                    isOn: Binding(
+                        get: { customPayloadMode },
+                        set: { enableCustom in
+                            guard enableCustom != customPayloadMode else { return }
+                            customPayloadMode = enableCustom
+                            if enableCustom {
+                                stashedStandardPath = fields.path
+                                if stashedCustomPayload.isEmpty {
+                                    stashedCustomPayload = CustomPayload.defaultTemplate(forPath: fields.path)
+                                }
+                                fields.path = stashedCustomPayload
+                            } else {
+                                stashedCustomPayload = fields.path
+                                fields.path = stashedStandardPath.isEmpty ? "/" : stashedStandardPath
+                            }
+                        }
+                    )
+                )
+                .labelsHidden()
+                .tint(LanunColors.cyan)
+            }
+            .padding(.top, 2)
+
+            if customPayloadMode {
+                Text("HTTP upgrade payload template")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(LanunColors.textSecondary)
+
+                TextEditor(text: $fields.path)
+                    .font(.system(size: 13, design: .monospaced))
+                    .foregroundColor(LanunColors.textPrimary)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .modifier(EditorClearBackground())
+                    .padding(8)
+                    .frame(minHeight: 112)
+                    .background(Color.black.opacity(0.32))
+                    .cornerRadius(10)
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(LanunColors.border, lineWidth: 1))
+
+                HStack(spacing: 8) {
+                    ForEach(["[crlf]", "[host]", "[split]"], id: \.self) { token in
+                        Button {
+                            fields.path += token
+                        } label: {
+                            Text(token)
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundColor(LanunColors.cyanText)
+                                .padding(.horizontal, 10)
+                                .frame(minHeight: 32)
+                                .background(Color.black.opacity(0.30))
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .stroke(LanunColors.border, lineWidth: 1)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Spacer(minLength: 0)
+                }
+
+                Text("Use [host], [crlf], and [split]. Custom TLS uses Apple system TLS without Xray fingerprinting.")
+                    .font(.system(size: 11))
+                    .foregroundColor(LanunColors.textSecondary)
+            } else {
+                labeledField("Path", placeholder: "/", text: $fields.path)
+            }
         }
     }
 
@@ -487,6 +606,16 @@ struct NodeEditorView: View {
             dismiss()
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+}
+
+private struct EditorClearBackground: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 16.0, *) {
+            content.scrollContentBackground(.hidden)
+        } else {
+            content
         }
     }
 }

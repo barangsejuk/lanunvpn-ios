@@ -11,8 +11,9 @@ import (
 )
 
 var (
-	xrayMu     sync.Mutex
-	activeXray *core.Instance
+	xrayMu       sync.Mutex
+	activeXray   *core.Instance
+	activeBridge *upgradeBridge
 )
 
 // StartXray starts a single in-process Xray-core instance from JSON.
@@ -24,6 +25,16 @@ func StartXray(configJSON, assetDir string) error {
 		_ = activeXray.Close()
 		activeXray = nil
 	}
+	if activeBridge != nil {
+		activeBridge.Close()
+		activeBridge = nil
+	}
+
+	effectiveConfig, bridge, err := PrepareUpgradeBridge(configJSON)
+	if err != nil {
+		return err
+	}
+	configJSON = effectiveConfig
 
 	if assetDir != "" {
 		_ = os.Setenv("XRAY_LOCATION_ASSET", assetDir)
@@ -33,20 +44,30 @@ func StartXray(configJSON, assetDir string) error {
 
 	cfg, err := core.LoadConfig("json", strings.NewReader(configJSON))
 	if err != nil {
+		if bridge != nil {
+			bridge.Close()
+		}
 		return err
 	}
 
 	inst, err := core.New(cfg)
 	if err != nil {
+		if bridge != nil {
+			bridge.Close()
+		}
 		return err
 	}
 
 	if err := inst.Start(); err != nil {
 		_ = inst.Close()
+		if bridge != nil {
+			bridge.Close()
+		}
 		return err
 	}
 
 	activeXray = inst
+	activeBridge = bridge
 	debug.FreeOSMemory()
 	return nil
 }
@@ -55,9 +76,14 @@ func StartXray(configJSON, assetDir string) error {
 func StopXray() {
 	xrayMu.Lock()
 	inst := activeXray
+	bridge := activeBridge
 	activeXray = nil
+	activeBridge = nil
 	xrayMu.Unlock()
 
+	if bridge != nil {
+		bridge.Close()
+	}
 	if inst != nil {
 		_ = inst.Close()
 		debug.FreeOSMemory()

@@ -7,6 +7,8 @@ struct HologramHubOverlayView: View {
     let downBytesPerSec: Double
     let upBytesPerSec: Double
 
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var phaseState = PhaseAccumulator()
 
     private final class PhaseAccumulator {
@@ -28,7 +30,9 @@ struct HologramHubOverlayView: View {
                     .scaledToFit()
             }
 
-            TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !isJoining && !isOnline)) { timeline in
+            let bursting = isJoining || (downBytesPerSec + upBytesPerSec >= 32768)
+            let paused = (!isJoining && !isOnline) || reduceMotion || scenePhase != .active
+            TimelineView(.animation(minimumInterval: bursting ? (1.0 / 60.0) : (1.0 / 30.0), paused: paused)) { timeline in
                 Canvas { context, size in
                     let now = timeline.date.timeIntervalSinceReferenceDate
                     updateTransitions(now: now)

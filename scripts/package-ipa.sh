@@ -47,8 +47,8 @@ cp -R "$APP_SRC" build/Payload/LanunVPN.app
 ldid -STunnel/LanunTunnel.entitlements "build/Payload/LanunVPN.app/PlugIns/LanunTunnel.appex/LanunTunnel"
 ldid -SApp/LanunVPN.entitlements "build/Payload/LanunVPN.app/LanunVPN"
 
-echo "== Creating LanunVPN-3.0.24-original-ios.ipa =="
-ditto -c -k --sequesterRsrc --keepParent build/Payload dist/LanunVPN-3.0.24-original-ios.ipa
+echo "== Creating LanunVPN-3.0.41-original-ios.ipa =="
+ditto -c -k --sequesterRsrc --keepParent build/Payload dist/LanunVPN-3.0.41-original-ios.ipa
 
-ls -lh dist/LanunVPN-3.0.24-original-ios.ipa
-unzip -l dist/LanunVPN-3.0.24-original-ios.ipa | head -n 60
+ls -lh dist/LanunVPN-3.0.41-original-ios.ipa
+unzip -l dist/LanunVPN-3.0.41-original-ios.ipa | head -n 60

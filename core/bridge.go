@@ -7,8 +7,16 @@ import "C"
 
 import (
 	"encoding/json"
+	"strings"
 	"unsafe"
 )
+
+func goStr(p *C.char) string {
+	if p == nil {
+		return ""
+	}
+	return C.GoString(p)
+}
 
 func main() {}
 
@@ -81,8 +89,57 @@ func LanunIsSSHRunning() C.int {
 
 //export LanunDetectCountry
 func LanunDetectCountry(socksPort C.int, socksPass *C.char) *C.char {
-	loc := DetectExitCountry(int(socksPort), C.GoString(socksPass))
+	loc := DetectExitCountry(int(socksPort), goStr(socksPass))
 	return C.CString(loc)
+}
+
+//export LanunProbeConnectivity
+func LanunProbeConnectivity(socksPort C.int, socksPass *C.char) C.int {
+	return C.int(ProbeConnectivity(int(socksPort), goStr(socksPass)))
+}
+
+//export LanunIsCustomPayload
+func LanunIsCustomPayload(path *C.char) C.int {
+	if IsCustomPayload(goStr(path)) {
+		return 1
+	}
+	return 0
+}
+
+//export LanunValidateCustomPayload
+func LanunValidateCustomPayload(transport, security, tlsJSON, host, path *C.char) *C.char {
+	var tlsMap map[string]any
+	rawTLS := strings.TrimSpace(goStr(tlsJSON))
+	if rawTLS != "" && rawTLS != "null" {
+		_ = json.Unmarshal([]byte(rawTLS), &tlsMap)
+	}
+	if err := ValidateCustomPayload(goStr(transport), goStr(security), tlsMap, goStr(host), goStr(path)); err != nil {
+		return C.CString(err.Error())
+	}
+	return nil
+}
+
+//export LanunStartHotspot
+func LanunStartHotspot(bindIP *C.char, socksPort C.int, socksPass *C.char, logDir *C.char) *C.char {
+	pass, err := StartHotspotProxy(goStr(bindIP), int(socksPort), goStr(socksPass), goStr(logDir))
+	res := map[string]any{}
+	if err != nil {
+		res["error"] = err.Error()
+	} else {
+		res["password"] = pass
+	}
+	raw, _ := json.Marshal(res)
+	return C.CString(string(raw))
+}
+
+//export LanunStopHotspot
+func LanunStopHotspot() {
+	StopHotspotProxy()
+}
+
+//export LanunHotspotStatus
+func LanunHotspotStatus() *C.char {
+	return C.CString(GetHotspotStatusJSON())
 }
 
 //export LanunFreeString

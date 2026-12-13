@@ -35,6 +35,8 @@
 	<true/>
 	<key>NSCameraUsageDescription</key>
 	<string>Scan node QR codes to import VPN profiles.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Discover personal hotspot interfaces and share the VPN proxy with nearby devices.</string>
 	<key>UILaunchScreen</key>
 	<dict>
 		<key>UIColorName</key>

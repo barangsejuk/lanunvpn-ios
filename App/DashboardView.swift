@@ -5,21 +5,26 @@ struct DashboardView: View {
     @Binding var selectedTab: Int
 
     @State private var skull3DReady = false
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var skull3DReady = false
     @State private var showDnsSheet = false
+    @State private var showHotspotSheet = false
 
     var body: some View {
         GeometryReader { geo in
             let consoleWidth = min(geo.size.width, 520)
             ScrollView(showsIndicators: false) {
-                HStack(spacing: 0) {
-                    Spacer(minLength: 0)
-                    OriginalConsoleCanvas(
-                        width: consoleWidth,
-                        designWidth: 653,
-                        designHeight: 979,
-                        minHeight: geo.size.height,
-                        backgroundImage: "ConsoleBody"
-                    ) { m in
+                VStack(spacing: 12) {
+                    HStack(spacing: 0) {
+                        Spacer(minLength: 0)
+                        OriginalConsoleCanvas(
+                            width: consoleWidth,
+                            designWidth: 653,
+                            designHeight: 979,
+                            minHeight: vpn.isConnected ? max(0, geo.size.height - 64) : geo.size.height,
+                            backgroundImage: "ConsoleBody"
+                        ) { m in
                         let statusFontSize = min(13.0, m.height * 54.0 / 979.0 * 0.45)
                         let activeFontSize = min(21.0, m.height * 64.0 / 979.0 * 0.52)
                         let flagFontSize = min(28.0, m.height * 60.0 / 979.0 * 0.68)
@@ -111,16 +116,20 @@ struct DashboardView: View {
                         }
 
                         // 3D Skull Hologram + Live Telemetry Hub (50, 261, 298, 357)
+                        let isJoining = vpn.vpnStatus == .connecting || vpn.vpnStatus == .reasserting
+                        let isBursting = isJoining || (vpn.downRateBytes + vpn.upRateBytes >= 32768)
+                        let animateHub = (vpn.isConnected || vpn.isBusy) && !reduceMotion && scenePhase == .active
                         ZStack {
                             SkullSurfaceView(
-                                isAnimating: vpn.isConnected || vpn.isBusy,
+                                isAnimating: animateHub,
+                                isBursting: isBursting,
                                 onReady: { ready in
                                     skull3DReady = ready
                                 }
                             )
                             HologramHubOverlayView(
                                 is3DReady: skull3DReady,
-                                isJoining: vpn.vpnStatus == .connecting || vpn.vpnStatus == .reasserting,
+                                isJoining: isJoining,
                                 isOnline: vpn.isConnected,
                                 downBytesPerSec: vpn.downRateBytes,
                                 upBytesPerSec: vpn.upRateBytes
@@ -184,14 +193,55 @@ struct DashboardView: View {
                         // Start / Stop VPN Button (105, 845, 440, 107)
                         connectButton(fontSize: buttonFontSize)
                             .consoleSlot(m, x: 105, y: 845, w: 440, h: 107)
+                        }
+                        Spacer(minLength: 0)
                     }
-                    Spacer(minLength: 0)
+
+                    if vpn.isConnected {
+                        hotspotButton(width: min(consoleWidth - 36, 360))
+                            .padding(.bottom, 12)
+                    }
                 }
+            }
+        }
+        .onAppear {
+            if vpn.isConnected {
+                vpn.refreshHotspotStatus()
+            }
+        }
+        .onChange(of: vpn.isConnected) { connected in
+            if connected {
+                vpn.refreshHotspotStatus()
             }
         }
         .sheet(isPresented: $showDnsSheet) {
             VPNDNSSettingsSheet(vpn: vpn)
         }
+        .fullScreenCover(isPresented: $showHotspotSheet) {
+            HotspotView(vpn: vpn)
+        }
+    }
+
+    private func hotspotButton(width: CGFloat) -> some View {
+        Button {
+            showHotspotSheet = true
+        } label: {
+            HStack(spacing: 10) {
+                MarkIconView(kind: "signal", color: LanunColors.cyanText, size: 20)
+                Text("VPN Hotspot")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundColor(LanunColors.textPrimary)
+                if vpn.hotspotActive {
+                    Text("· Active")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(LanunColors.okGreen)
+                }
+            }
+            .frame(width: width, height: 48)
+            .lanunGlass(highlighted: vpn.hotspotActive, radius: 14)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("VPN Hotspot")
     }
 
     @ViewBuilder

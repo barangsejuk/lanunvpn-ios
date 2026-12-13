@@ -21,8 +21,10 @@ struct LanunVPNApp: App {
                         Group {
                             if selectedTab == 0 {
                                 DashboardView(vpn: vpn, selectedTab: $selectedTab)
-                            } else {
+                            } else if selectedTab == 1 {
                                 NodesView(vpn: vpn, selectedTab: $selectedTab)
+                            } else {
+                                FallbackView(vpn: vpn)
                             }
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -85,43 +87,68 @@ private struct OriginalBottomNavBar: View {
     let containerWidth: CGFloat
     @Binding var selectedTab: Int
 
-    var body: some View {
-        let navWidth = containerWidth
-        let navHeight = max(48, (navWidth * 120.0 / 653.0).rounded())
+    private let barTopColor = Color(red: 0x09 / 255, green: 0x1D / 255, blue: 0x2E / 255)
+    private let barBottomColor = Color(red: 0x04 / 255, green: 0x11 / 255, blue: 0x1E / 255)
+    private let barBorderColor = Color(red: 0x12 / 255, green: 0x30 / 255, blue: 0x44 / 255)
+    private let activeColor = Color(red: 0x5A / 255, green: 0xF5 / 255, blue: 0xFF / 255)
+    private let mutedColor = Color(red: 0xB4 / 255, green: 0xCA / 255, blue: 0xDB / 255)
 
+    var body: some View {
         HStack(spacing: 0) {
             Spacer(minLength: 0)
-            ZStack {
-                // ConsoleNav & ConsoleNavNodes already contain the icons and tab titles in the bitmap.
-                Image(selectedTab == 0 ? "ConsoleNav" : "ConsoleNavNodes")
-                    .resizable()
-                    .frame(width: navWidth, height: navHeight)
-
-                HStack(spacing: 0) {
-                    Button {
-                        selectedTab = 0
-                    } label: {
-                        Color.clear
-                            .contentShape(Rectangle())
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Dashboard")
-
-                    Button {
-                        selectedTab = 1
-                    } label: {
-                        Color.clear
-                            .contentShape(Rectangle())
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Nodes")
-                }
+            HStack(spacing: 6) {
+                tabButton(index: 0, icon: "dashboard", title: "Dashboard")
+                tabButton(index: 1, icon: "nodes", title: "Nodes")
+                tabButton(index: 2, icon: "route", title: "Auto Switch")
             }
-            .frame(width: navWidth, height: navHeight)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(width: containerWidth, height: 64)
+            .background(
+                LinearGradient(
+                    colors: [barTopColor, barBottomColor],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+            .overlay(alignment: .top) {
+                Rectangle()
+                    .fill(barBorderColor)
+                    .frame(height: 1)
+            }
             Spacer(minLength: 0)
         }
-        .background(Color(red: 5 / 255, green: 11 / 255, blue: 24 / 255).ignoresSafeArea(edges: .bottom))
+        .background(barBottomColor.ignoresSafeArea(edges: .bottom))
+    }
+
+    private func tabButton(index: Int, icon: String, title: String) -> some View {
+        let isSelected = selectedTab == index
+        let tint = isSelected ? activeColor : mutedColor
+
+        return Button {
+            selectedTab = index
+        } label: {
+            VStack(spacing: 3) {
+                MarkIconView(kind: icon, color: tint, size: 22)
+                Text(title)
+                    .font(.system(size: 11, weight: isSelected ? .bold : .medium))
+                    .foregroundColor(tint)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(isSelected ? Color(red: 0x41 / 255, green: 0xF6 / 255, blue: 0xFF / 255).opacity(0.11) : .clear)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(isSelected ? activeColor.opacity(0.35) : .clear, lineWidth: 1)
+                    )
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }

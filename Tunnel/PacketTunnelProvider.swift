@@ -25,11 +25,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var pushedTxPkts: UInt64 = 0
     private var pushedTxBytes: UInt64 = 0
     private var startedAt: TimeInterval = 0
-    private var exitCountry: String = ""
-    private var activeNodeName: String = ""
-    private var activeDetail: String = ""
-    private var isUnencryptedVless: Bool = false
-    private let stateLock = NSLock()
+    var exitCountry: String = ""
+    var activeNodeName: String = ""
+    var activeDetail: String = ""
+    var isUnencryptedVless: Bool = false
+    let stateLock = NSLock()
+    var currentProfile: Profile?
+    var activeSocksPort: Int = 0
+    var activeSocksPassword: String = ""
+    var activeVpnDns: String = "1.1.1.1"
+    var healthTimer: DispatchSourceTimer?
+    var healthMisses: Int = 0
+    var isSwitchingNode: Bool = false
+    var healthEpoch: Int = 0
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         let config = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration ?? [:]
@@ -165,6 +173,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     self.startTelemetryServer()
                     self.startStatsTimer()
                     self.probeCountry(port: localPort, password: proxyPass, attemptsLeft: 2)
+                    self.configureFeaturesForTunnelStart(
+                        profile: profile,
+                        socksPort: localPort,
+                        socksPass: proxyPass,
+                        vpnDns: vpnDns
+                    )
                     completionHandler(nil)
                 }
             } catch {
@@ -176,6 +190,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
+        stopAllFeatures()
         stopStatsTimer()
         stopTelemetryServer()
         stateLock.lock()
@@ -208,9 +223,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
-        let payload = captureAndPersistStats()
-        let out = try? JSONSerialization.data(withJSONObject: payload, options: [])
-        completionHandler?(out)
+        handleFeatureAppMessage(messageData, completionHandler: completionHandler)
     }
 
     private func startTelemetryServer() {
@@ -341,6 +354,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let detail = activeDetail
         let started = startedAt
         let unencrypted = isUnencryptedVless
+        let activeProfileId = currentProfile?.id.uuidString ?? ""
         stateLock.unlock()
 
         if fd >= 0 {
@@ -378,7 +392,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "detail": detail,
             "startedAt": NSNumber(value: started),
             "utunName": utunName,
-            "unencryptedVless": unencrypted
+            "unencryptedVless": unencrypted,
+            "profileId": activeProfileId
         ]
     }
 
@@ -393,7 +408,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return String(cString: buf)
     }
 
-    private func probeCountry(port: Int, password: String, attemptsLeft: Int) {
+    func probeCountry(port: Int, password: String, attemptsLeft: Int) {
         DispatchQueue.global(qos: .utility).async {
             let cPass = strdup(password)!
             let ptr = LanunDetectCountry(Int32(port), cPass)
@@ -416,7 +431,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    private static func buildNetworkSettings(dnsServer: String) -> NEPacketTunnelNetworkSettings {
+    static func buildNetworkSettings(dnsServer: String) -> NEPacketTunnelNetworkSettings {
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "198.18.0.1")
         settings.mtu = 1500
 
@@ -473,7 +488,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return Int(UInt16(bigEndian: addr.sin_port))
     }
 
-    private static func waitForLocalProxy(port: Int, password: String, timeoutSeconds: TimeInterval) -> Bool {
+    static func waitForLocalProxy(port: Int, password: String, timeoutSeconds: TimeInterval) -> Bool {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         while Date() < deadline {
             if checkSocksAuth(port: port, password: password) {

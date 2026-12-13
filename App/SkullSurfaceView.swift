@@ -191,6 +191,7 @@ final class HologramSCNView: SCNView {
 
 struct SkullSurfaceView: UIViewRepresentable {
     let isAnimating: Bool
+    let isBursting: Bool
     let onReady: (Bool) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -203,7 +204,7 @@ struct SkullSurfaceView: UIViewRepresentable {
         scnView.isOpaque = false
         scnView.antialiasingMode = .multisampling4X
         scnView.allowsCameraControl = false
-        scnView.preferredFramesPerSecond = 60
+        scnView.preferredFramesPerSecond = 30
 
         let scene = SCNScene()
         scene.background.contents = UIColor.clear
@@ -258,9 +259,17 @@ struct SkullSurfaceView: UIViewRepresentable {
         coord.isAnimating = isAnimating
         if isAnimating && !wasAnimating {
             coord.motionStartTime = nil
+            coord.boost(for: 1.8)
+        }
+        if isBursting {
+            coord.boost(for: 1.2)
+        }
+        let targetFPS = coord.isCurrentlyBursting ? 60 : 30
+        if uiView.preferredFramesPerSecond != targetFPS {
+            uiView.preferredFramesPerSecond = targetFPS
         }
         uiView.updateFrustumScale()
-        if coord.hasMesh {
+        if coord.hasMesh && (isAnimating || !coord.reportedReadyFlag) {
             uiView.isPlaying = true
         }
     }
@@ -274,6 +283,19 @@ struct SkullSurfaceView: UIViewRepresentable {
         var isAnimating = false
         var motionStartTime: TimeInterval?
         private var reportedReady = false
+        var reportedReadyFlag: Bool { reportedReady }
+        private var burstUntil: Date = .distantPast
+
+        func boost(for seconds: TimeInterval) {
+            let candidate = Date().addingTimeInterval(seconds)
+            if candidate > burstUntil {
+                burstUntil = candidate
+            }
+        }
+
+        var isCurrentlyBursting: Bool {
+            Date() < burstUntil
+        }
 
         private var isDragging = false
         private var dragYaw: Float = 0
