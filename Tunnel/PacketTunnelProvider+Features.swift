@@ -136,6 +136,7 @@ extension PacketTunnelProvider {
         let current = currentProfile
         let port = activeSocksPort
         let pass = activeSocksPassword
+        let vpnDns = activeVpnDns.isEmpty ? AppGroup.vpnDns : activeVpnDns
         let cachedResolved = resolvedHostCache
         stateLock.unlock()
 
@@ -212,7 +213,8 @@ extension PacketTunnelProvider {
         }
 
         if wasSsh {
-            let updatedSettings = Self.buildNetworkSettings(dnsServer: vpnDns)
+            let excluded = resolvedBackup ?? (Self.isIPLiteral(next.host) ? Self.unbracketHost(next.host) : nil)
+            let updatedSettings = Self.buildNetworkSettings(dnsServer: vpnDns, excludedServerIP: excluded)
             setTunnelNetworkSettings(updatedSettings, completionHandler: nil)
         }
 
