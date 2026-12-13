@@ -4,7 +4,6 @@ struct DashboardView: View {
     @ObservedObject var vpn: VPNManager
     @Binding var selectedTab: Int
 
-    @State private var skull3DReady = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var skull3DReady = false

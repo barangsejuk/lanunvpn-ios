@@ -325,7 +325,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         timer?.cancel()
     }
 
-    private func captureAndPersistStats() -> [String: Any] {
+    func captureAndPersistStats() -> [String: Any] {
         var txPkts: Int = 0
         var txBytes: Int = 0
         var rxPkts: Int = 0

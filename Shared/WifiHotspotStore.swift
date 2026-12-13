@@ -109,18 +109,18 @@ enum WifiHotspotStore {
     }
 
     private static func loadFallback() -> [WifiHotspotProfile] {
-        guard let data = AppGroup.defaults?.data(forKey: fallbackDefaultsKey) else {
+        guard let data = AppGroup.defaults.data(forKey: fallbackDefaultsKey) else {
             return []
         }
         return (try? JSONDecoder().decode([WifiHotspotProfile].self, from: data)) ?? []
     }
 
     private static func saveFallback(_ data: Data) -> Bool {
-        AppGroup.defaults?.set(data, forKey: fallbackDefaultsKey)
-        return AppGroup.defaults != nil
+        AppGroup.defaults.set(data, forKey: fallbackDefaultsKey)
+        return true
     }
 
     private static func clearFallback() {
-        AppGroup.defaults?.removeObject(forKey: fallbackDefaultsKey)
+        AppGroup.defaults.removeObject(forKey: fallbackDefaultsKey)
     }
 }
