@@ -37,6 +37,10 @@
 	<string>Scan node QR codes to import VPN profiles.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Discover personal hotspot interfaces and share the VPN proxy with nearby devices.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_lanun._tcp</string>
+	</array>
 	<key>UILaunchScreen</key>
 	<dict>
 		<key>UIColorName</key>

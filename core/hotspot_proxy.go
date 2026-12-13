@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hmac"
@@ -47,11 +48,14 @@ type hotspotPorts struct {
 type hotspotServer struct {
 	bindIP          string
 	listenIP        string
+	mode            string
+	directErr       string
 	password        string
 	ssMasterKey     []byte
 	tunnelSocksPort int
 	tunnelSocksPass string
 	ports           hotspotPorts
+	ssUDPPort       int
 
 	socksLn net.Listener
 	httpLn  net.Listener
@@ -104,16 +108,17 @@ func startHotspotProxyOnPorts(bindIP string, tunnelSocksPort int, tunnelSocksPas
 		return nil, err
 	}
 
-	// Listen on 0.0.0.0 for LAN/Hotspot IPs so starting before iOS brings up bridge100
-	// never fails with EADDRNOTAVAIL; non-private peers are rejected on Accept/ReadFromUDP.
-	listenIP := "0.0.0.0"
-	if ip.IsLoopback() {
-		listenIP = cleanIP
+	// Stop any previous instance before binding the fixed hotspot ports so retries never self-collide.
+	hs.mu.Lock()
+	prev := hs.server
+	hs.server = nil
+	hs.mu.Unlock()
+	if prev != nil {
+		prev.close()
 	}
 
 	srv := &hotspotServer{
 		bindIP:          cleanIP,
-		listenIP:        listenIP,
 		password:        password,
 		ssMasterKey:     evpBytesToKey([]byte(password), ssKeySize),
 		tunnelSocksPort: tunnelSocksPort,
@@ -124,67 +129,60 @@ func startHotspotProxyOnPorts(bindIP string, tunnelSocksPort int, tunnelSocksPas
 		clients:         make(map[string]int64),
 	}
 
-	cleanupOnErr := func() {
-		srv.close()
+	var (
+		pacLn, socksLn, httpLn, ssLn net.Listener
+		ssUDP                        *net.UDPConn
+		bound                        hotspotPorts
+		ssUDPPort                    int
+		bindErr                      error
+	)
+
+	if ip.IsLoopback() {
+		srv.listenIP = cleanIP
+		srv.mode = "direct"
+		pacLn, socksLn, httpLn, ssLn, ssUDP, bound, ssUDPPort, bindErr = bindHotspotListeners(cleanIP, ports)
+		if bindErr != nil {
+			return nil, bindErr
+		}
+	} else {
+		// 1) Try 0.0.0.0 so hotspot keeps working across bridge100 setup/flaps.
+		pacLn, socksLn, httpLn, ssLn, ssUDP, bound, ssUDPPort, bindErr = bindHotspotListeners("0.0.0.0", ports)
+		if bindErr == nil {
+			srv.listenIP = "0.0.0.0"
+			srv.mode = "direct"
+		} else {
+			err0 := bindErr
+			// 2) Try specific hotspot gateway IP if wildcard listen is blocked.
+			pacLn, socksLn, httpLn, ssLn, ssUDP, bound, ssUDPPort, bindErr = bindHotspotListeners(cleanIP, ports)
+			if bindErr == nil {
+				srv.listenIP = cleanIP
+				srv.mode = "direct"
+			} else {
+				errClean := bindErr
+				// 3) Fallback for iOS PacketTunnel extension sandboxes that deny non-loopback binds:
+				//    listen on 127.0.0.1 ephemeral ports and let the host app relay 0.0.0.0 -> 127.0.0.1.
+				pacLn, socksLn, httpLn, ssLn, ssUDP, bound, ssUDPPort, bindErr = bindHotspotListeners("127.0.0.1", hotspotPorts{})
+				if bindErr != nil {
+					return nil, fmt.Errorf("direct bind (%v / %v) and loopback fallback failed: %w", err0, errClean, bindErr)
+				}
+				srv.listenIP = "127.0.0.1"
+				srv.mode = "app_relay"
+				srv.directErr = fmt.Sprintf("%v | %v", err0, errClean)
+			}
+		}
 	}
 
-	pacLn, err := net.Listen("tcp4", net.JoinHostPort(listenIP, strconv.Itoa(ports.pac)))
-	if err != nil {
-		cleanupOnErr()
-		return nil, fmt.Errorf("Could not bind PAC server on port %d: %w", ports.pac, err)
-	}
 	srv.pacLn = pacLn
-
-	socksLn, err := net.Listen("tcp4", net.JoinHostPort(listenIP, strconv.Itoa(ports.socks)))
-	if err != nil {
-		cleanupOnErr()
-		return nil, fmt.Errorf("Could not bind hotspot SOCKS5 server on port %d: %w", ports.socks, err)
-	}
 	srv.socksLn = socksLn
-
-	httpLn, err := net.Listen("tcp4", net.JoinHostPort(listenIP, strconv.Itoa(ports.http)))
-	if err != nil {
-		cleanupOnErr()
-		return nil, fmt.Errorf("Could not bind hotspot HTTP proxy on port %d: %w", ports.http, err)
-	}
 	srv.httpLn = httpLn
-
-	ssLn, err := net.Listen("tcp4", net.JoinHostPort(listenIP, strconv.Itoa(ports.ss)))
-	if err != nil {
-		cleanupOnErr()
-		return nil, fmt.Errorf("Could not bind hotspot Shadowsocks TCP on port %d: %w", ports.ss, err)
-	}
 	srv.ssLn = ssLn
-
-	ssUDPPort := ports.ss
-	if ssUDPPort == 0 {
-		ssUDPPort = ssLn.Addr().(*net.TCPAddr).Port
-	}
-	udpAddr := &net.UDPAddr{
-		IP:   net.ParseIP(listenIP).To4(),
-		Port: ssUDPPort,
-	}
-	ssUDP, err := net.ListenUDP("udp4", udpAddr)
-	if err != nil {
-		cleanupOnErr()
-		return nil, fmt.Errorf("Could not bind hotspot Shadowsocks UDP on port %d: %w", ports.ss, err)
-	}
 	srv.ssUDP = ssUDP
-
-	srv.ports = hotspotPorts{
-		socks: socksLn.Addr().(*net.TCPAddr).Port,
-		http:  httpLn.Addr().(*net.TCPAddr).Port,
-		ss:    ssLn.Addr().(*net.TCPAddr).Port,
-		pac:   pacLn.Addr().(*net.TCPAddr).Port,
-	}
+	srv.ports = bound
+	srv.ssUDPPort = ssUDPPort
 
 	hs.mu.Lock()
-	prev := hs.server
 	hs.server = srv
 	hs.mu.Unlock()
-	if prev != nil {
-		prev.close()
-	}
 
 	pacBody := BuildPACScript(cleanIP)
 	go srv.acceptLoop(pacLn, func(c net.Conn, _ string) { handlePACConn(c, pacBody) })
@@ -194,6 +192,81 @@ func startHotspotProxyOnPorts(bindIP string, tunnelSocksPort int, tunnelSocksPas
 	go srv.serveShadowsocksUDP()
 
 	return srv, nil
+}
+
+func bindHotspotListeners(listenAddr string, ports hotspotPorts) (
+	pacLn net.Listener,
+	socksLn net.Listener,
+	httpLn net.Listener,
+	ssLn net.Listener,
+	ssUDP *net.UDPConn,
+	bound hotspotPorts,
+	ssUDPPort int,
+	err error,
+) {
+	cleanup := func() {
+		for _, ln := range []net.Listener{pacLn, socksLn, httpLn, ssLn} {
+			if ln != nil {
+				_ = ln.Close()
+			}
+		}
+		if ssUDP != nil {
+			_ = ssUDP.Close()
+		}
+	}
+
+	lc := net.ListenConfig{Control: setReuseSocketOptions}
+	ctx := context.Background()
+
+	pacLn, err = lc.Listen(ctx, "tcp4", net.JoinHostPort(listenAddr, strconv.Itoa(ports.pac)))
+	if err != nil {
+		cleanup()
+		return nil, nil, nil, nil, nil, hotspotPorts{}, 0, fmt.Errorf("PAC (%s:%d): %w", listenAddr, ports.pac, err)
+	}
+	socksLn, err = lc.Listen(ctx, "tcp4", net.JoinHostPort(listenAddr, strconv.Itoa(ports.socks)))
+	if err != nil {
+		cleanup()
+		return nil, nil, nil, nil, nil, hotspotPorts{}, 0, fmt.Errorf("SOCKS5 (%s:%d): %w", listenAddr, ports.socks, err)
+	}
+	httpLn, err = lc.Listen(ctx, "tcp4", net.JoinHostPort(listenAddr, strconv.Itoa(ports.http)))
+	if err != nil {
+		cleanup()
+		return nil, nil, nil, nil, nil, hotspotPorts{}, 0, fmt.Errorf("HTTP (%s:%d): %w", listenAddr, ports.http, err)
+	}
+	ssLn, err = lc.Listen(ctx, "tcp4", net.JoinHostPort(listenAddr, strconv.Itoa(ports.ss)))
+	if err != nil {
+		cleanup()
+		return nil, nil, nil, nil, nil, hotspotPorts{}, 0, fmt.Errorf("Shadowsocks TCP (%s:%d): %w", listenAddr, ports.ss, err)
+	}
+
+	wantUDPPort := ports.ss
+	if wantUDPPort == 0 {
+		wantUDPPort = ssLn.Addr().(*net.TCPAddr).Port
+	}
+	pc, err := lc.ListenPacket(ctx, "udp4", net.JoinHostPort(listenAddr, strconv.Itoa(wantUDPPort)))
+	if err != nil && ports.ss == 0 {
+		pc, err = lc.ListenPacket(ctx, "udp4", net.JoinHostPort(listenAddr, "0"))
+	}
+	if err != nil {
+		cleanup()
+		return nil, nil, nil, nil, nil, hotspotPorts{}, 0, fmt.Errorf("Shadowsocks UDP (%s:%d): %w", listenAddr, wantUDPPort, err)
+	}
+	uc, ok := pc.(*net.UDPConn)
+	if !ok {
+		_ = pc.Close()
+		cleanup()
+		return nil, nil, nil, nil, nil, hotspotPorts{}, 0, errors.New("unexpected packet listener type")
+	}
+	ssUDP = uc
+
+	bound = hotspotPorts{
+		socks: socksLn.Addr().(*net.TCPAddr).Port,
+		http:  httpLn.Addr().(*net.TCPAddr).Port,
+		ss:    ssLn.Addr().(*net.TCPAddr).Port,
+		pac:   pacLn.Addr().(*net.TCPAddr).Port,
+	}
+	ssUDPPort = ssUDP.LocalAddr().(*net.UDPAddr).Port
+	return pacLn, socksLn, httpLn, ssLn, ssUDP, bound, ssUDPPort, nil
 }
 
 func StopHotspotProxy() {
@@ -231,7 +304,11 @@ func (s *hotspotServer) statusJSON() string {
 	s.mu.Lock()
 	active := !s.closed
 	bindIP := s.bindIP
+	mode := s.mode
+	directErr := s.directErr
 	password := s.password
+	ports := s.ports
+	ssUDPPort := s.ssUDPPort
 	activeClients := make([]string, 0, len(s.clients))
 	for ip, ts := range s.clients {
 		if ts >= cutoff {
@@ -246,8 +323,21 @@ func (s *hotspotServer) statusJSON() string {
 	payload := map[string]any{
 		"active":   active,
 		"bindIP":   bindIP,
+		"mode":     mode,
 		"password": password,
 		"clients":  activeClients,
+	}
+	if mode == "app_relay" {
+		payload["loopbackPorts"] = map[string]int{
+			"socks": ports.socks,
+			"http":  ports.http,
+			"ss":    ports.ss,
+			"ssUDP": ssUDPPort,
+			"pac":   ports.pac,
+		}
+		if directErr != "" {
+			payload["directError"] = directErr
+		}
 	}
 	raw, _ := json.Marshal(payload)
 	return string(raw)

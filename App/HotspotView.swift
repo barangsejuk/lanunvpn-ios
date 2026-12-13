@@ -53,6 +53,7 @@ struct HotspotView: View {
         }
         .preferredColorScheme(.dark)
         .onAppear {
+            HotspotAppRelay.triggerLocalNetworkAccess()
             loadWifiProfiles()
             vpn.refreshHotspotStatus()
             if !vpn.hotspotActive {
@@ -266,6 +267,12 @@ struct HotspotView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                     .buttonStyle(.plain)
+                }
+
+                if vpn.hotspotMode == "app_relay" {
+                    Text("Foreground relay active. Keep LanunVPN open while sharing.")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(Color(red: 0xFF / 255, green: 0xD1 / 255, blue: 0x66 / 255))
                 }
 
                 if showClientsList {

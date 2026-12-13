@@ -141,8 +141,12 @@ extension VPNManager {
             return
         }
         guard !hotspotActive && !hotspotPending else { return }
+        if silent && hotspotLastError != nil {
+            return
+        }
 
         if !silent {
+            hotspotLastError = nil
             hotspotDetecting = true
             hotspotStatusText = "Detecting hotspot..."
         }
@@ -167,15 +171,19 @@ extension VPNManager {
     func startHotspotSharing(device: String, ip: String) {
         let cleanIP = ip.trimmingCharacters(in: .whitespacesAndNewlines)
         guard Self.isPrivateIPv4(cleanIP) else {
-            hotspotStatusText = "Enter a valid IPv4 gateway address."
+            hotspotLastError = "Enter a valid IPv4 gateway address."
+            hotspotStatusText = hotspotLastError ?? ""
             return
         }
         guard isConnected else {
-            hotspotStatusText = "Connect to the VPN before starting hotspot sharing."
+            hotspotLastError = "Connect to the VPN before starting hotspot sharing."
+            hotspotStatusText = hotspotLastError ?? ""
             return
         }
         guard !hotspotPending else { return }
 
+        HotspotAppRelay.triggerLocalNetworkAccess()
+        hotspotLastError = nil
         hotspotPending = true
         AppGroup.hotspotStoppedHere = false
         hotspotStatusText = "Starting proxy..."
@@ -187,7 +195,8 @@ extension VPNManager {
         ]
         guard let body = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
             hotspotPending = false
-            hotspotStatusText = "Could not encode hotspot request."
+            hotspotLastError = "Could not encode hotspot request."
+            hotspotStatusText = hotspotLastError ?? ""
             return
         }
 
@@ -202,7 +211,10 @@ extension VPNManager {
 
     func stopHotspotSharing() {
         AppGroup.hotspotStoppedHere = true
+        hotspotLastError = nil
         hotspotPending = false
+        hotspotMode = ""
+        HotspotAppRelay.shared.stop()
         let body = (try? JSONSerialization.data(withJSONObject: ["cmd": "stopHotspot"], options: [])) ?? Data()
         sendProviderFeatureCommand(body) { [weak self] _ in
             Task { @MainActor in
@@ -212,6 +224,7 @@ extension VPNManager {
                 self.hotspotBindDevice = ""
                 self.hotspotPassword = ""
                 self.hotspotClients = []
+                self.hotspotMode = ""
                 self.hotspotStatusText = "Sharing stopped."
             }
         }
@@ -222,6 +235,8 @@ extension VPNManager {
             hotspotActive = false
             hotspotPassword = ""
             hotspotClients = []
+            hotspotMode = ""
+            HotspotAppRelay.shared.stop()
             return
         }
         let body = (try? JSONSerialization.data(withJSONObject: ["cmd": "hotspotStatus"], options: [])) ?? Data()
@@ -236,39 +251,165 @@ extension VPNManager {
         guard let data,
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             if let fallbackError {
+                hotspotLastError = fallbackError
                 hotspotStatusText = fallbackError
             }
             return
         }
         if let err = obj["error"] as? String, !err.isEmpty {
             hotspotActive = false
+            hotspotMode = ""
+            HotspotAppRelay.shared.stop()
+            hotspotLastError = err
             hotspotStatusText = err
             return
         }
         let active = obj["active"] as? Bool ?? false
-        hotspotActive = active
-        hotspotBindIP = obj["bindIP"] as? String ?? ""
-        hotspotPassword = obj["password"] as? String ?? ""
-        hotspotClients = obj["clients"] as? [String] ?? []
+        let bindIP = obj["bindIP"] as? String ?? ""
+        let mode = obj["mode"] as? String ?? "direct"
+
         if active {
+            if mode == "app_relay",
+               let lp = obj["loopbackPorts"] as? [String: Any],
+               let socks = (lp["socks"] as? NSNumber)?.intValue,
+               let http = (lp["http"] as? NSNumber)?.intValue,
+               let ss = (lp["ss"] as? NSNumber)?.intValue,
+               let ssUDP = (lp["ssUDP"] as? NSNumber)?.intValue,
+               let pac = (lp["pac"] as? NSNumber)?.intValue,
+               socks > 0, http > 0, ss > 0, ssUDP > 0, pac > 0 {
+                let ports = HotspotAppRelay.LoopbackPorts(
+                    socks: UInt16(socks),
+                    http: UInt16(http),
+                    ss: UInt16(ss),
+                    ssUDP: UInt16(ssUDP),
+                    pac: UInt16(pac)
+                )
+                do {
+                    try HotspotAppRelay.shared.start(bindIP: bindIP, loopbackPorts: ports)
+                } catch {
+                    HotspotAppRelay.shared.stop()
+                    hotspotActive = false
+                    hotspotMode = ""
+                    hotspotLastError = error.localizedDescription
+                    hotspotStatusText = error.localizedDescription
+                    let stopBody = (try? JSONSerialization.data(withJSONObject: ["cmd": "stopHotspot"], options: [])) ?? Data()
+                    sendProviderFeatureCommand(stopBody) { _ in }
+                    return
+                }
+            } else {
+                HotspotAppRelay.shared.stop()
+            }
+
+            hotspotLastError = nil
+            hotspotActive = true
+            hotspotMode = mode
+            hotspotBindIP = bindIP
+            hotspotPassword = obj["password"] as? String ?? ""
+            var mergedClients = Set(obj["clients"] as? [String] ?? [])
+            if mode == "app_relay" {
+                mergedClients.formUnion(HotspotAppRelay.shared.activeClients())
+            }
+            hotspotClients = mergedClients.sorted()
             hotspotStatusText = "Sharing via Proxy"
-        } else if hotspotOptions.isEmpty && fallbackError == nil {
-            hotspotStatusText = "Turn on Personal Hotspot and connect the second device."
+        } else {
+            hotspotActive = false
+            hotspotMode = ""
+            hotspotBindIP = ""
+            hotspotPassword = ""
+            hotspotClients = []
+            HotspotAppRelay.shared.stop()
+            if hotspotOptions.isEmpty && fallbackError == nil && hotspotLastError == nil {
+                hotspotStatusText = "Turn on Personal Hotspot and connect the second device."
+            }
         }
     }
 
     private func sendProviderFeatureCommand(_ data: Data, completion: @escaping (Data?) -> Void) {
-        guard let session = providerSession else {
-            completion(nil)
+        if let session = providerSession {
+            dispatchFeatureCommand(data, session: session, completion: completion)
             return
         }
-        do {
-            try session.sendProviderMessage(data) { response in
-                completion(response)
+        Task { @MainActor [weak self] in
+            guard let self else {
+                completion(nil)
+                return
             }
-        } catch {
-            completion(nil)
+            let session = await self.refreshProviderSession()
+            self.dispatchFeatureCommand(data, session: session, completion: completion)
         }
+    }
+
+    private func dispatchFeatureCommand(_ data: Data, session: NETunnelProviderSession?, completion: @escaping (Data?) -> Void) {
+        if let session {
+            do {
+                try session.sendProviderMessage(data) { response in
+                    if let response {
+                        completion(response)
+                        return
+                    }
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        completion(Self.sendLoopbackFeatureCommand(data, ipcError: "Tunnel XPC returned no reply."))
+                    }
+                }
+                return
+            } catch {
+                let errText = error.localizedDescription
+                DispatchQueue.global(qos: .userInitiated).async {
+                    completion(Self.sendLoopbackFeatureCommand(data, ipcError: errText))
+                }
+                return
+            }
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            completion(Self.sendLoopbackFeatureCommand(data, ipcError: "Tunnel session is unavailable."))
+        }
+    }
+
+    nonisolated private static func sendLoopbackFeatureCommand(_ data: Data, ipcError: String) -> Data? {
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else {
+            return try? JSONSerialization.data(withJSONObject: ["active": false, "error": "Tunnel IPC failed: \(ipcError)"], options: [])
+        }
+        defer { close(fd) }
+
+        var rcvTv = timeval(tv_sec: 1, tv_usec: 500_000)
+        var sndTv = timeval(tv_sec: 0, tv_usec: 200_000)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcvTv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTv, socklen_t(MemoryLayout<timeval>.size))
+
+        for port in AppGroup.telemetryPorts {
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = port.bigEndian
+            addr.sin_addr = in_addr(s_addr: UInt32(0x7F00_0001).bigEndian)
+            _ = data.withUnsafeBytes { raw in
+                withUnsafePointer(to: &addr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                        sendto(fd, raw.baseAddress, raw.count, 0, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+            }
+        }
+
+        var buf = [UInt8](repeating: 0, count: 4096)
+        var fromAddr = sockaddr_in()
+        var fromLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let n = withUnsafeMutablePointer(to: &fromAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                recvfrom(fd, &buf, buf.count, 0, saPtr, &fromLen)
+            }
+        }
+        if n > 0 {
+            let reply = Data(buf[0..<Int(n)])
+            if (try? JSONSerialization.jsonObject(with: reply)) != nil {
+                return reply
+            }
+        }
+        return try? JSONSerialization.data(
+            withJSONObject: ["active": false, "error": "Could not reach tunnel extension (\(ipcError))."],
+            options: []
+        )
     }
 
     static func isEligibleHotspotInterface(_ name: String) -> Bool {

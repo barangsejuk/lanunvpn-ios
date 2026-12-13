@@ -43,7 +43,9 @@ final class VPNManager: ObservableObject {
     @Published var hotspotBindDevice: String = ""
     @Published var hotspotPassword: String = ""
     @Published var hotspotClients: [String] = []
+    @Published var hotspotMode: String = ""
     @Published var hotspotStatusText: String = "Turn on Personal Hotspot on this iPhone and connect the VPN."
+    var hotspotLastError: String?
 
     private var manager: NETunnelProviderManager?
     private var activeSession: NETunnelProviderSession?
@@ -393,6 +395,14 @@ final class VPNManager: ObservableObject {
         (activeSession ?? manager?.connection)?.stopVPNTunnel()
     }
 
+    func refreshProviderSession() async -> NETunnelProviderSession? {
+        if let existing = providerSession {
+            return existing
+        }
+        await loadTunnelManager()
+        return providerSession
+    }
+
     private func loadTunnelManager() async {
         do {
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
@@ -573,6 +583,9 @@ final class VPNManager: ObservableObject {
                 hotspotBindDevice = ""
                 hotspotPassword = ""
                 hotspotClients = []
+                hotspotMode = ""
+                hotspotLastError = nil
+                HotspotAppRelay.shared.stop()
                 fallbackTriedIds = []
                 AppGroup.saveHotspotStatusJSON("")
                 resetSessionTelemetry()

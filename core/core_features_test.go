@@ -624,7 +624,7 @@ func TestHotspotPeerAllowlistAndMultiProtocolProxy(t *testing.T) {
 	ssConn.Close()
 
 	// 6) Shadowsocks AEAD aes-128-gcm UDP through hotspot -> upstream -> UDP echo
-	ssUDPClient, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: srv.ports.ss})
+	ssUDPClient, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: srv.ssUDPPort})
 	if err != nil {
 		t.Fatalf("dial hs ss udp: %v", err)
 	}
@@ -662,6 +662,36 @@ func TestHotspotPeerAllowlistAndMultiProtocolProxy(t *testing.T) {
 	stopped := GetHotspotStatusJSON()
 	if !strings.Contains(stopped, `"active":false`) {
 		t.Fatalf("expected inactive hotspot after stop, got: %s", stopped)
+	}
+}
+
+func TestHotspotAppRelayStatusJSON(t *testing.T) {
+	srv := &hotspotServer{
+		bindIP:    "172.20.10.1",
+		listenIP:  "127.0.0.1",
+		mode:      "app_relay",
+		directErr: "permission denied",
+		password:  "abcd1234abcd1234",
+		ports: hotspotPorts{
+			socks: 51001,
+			http:  51002,
+			ss:    51003,
+			pac:   51004,
+		},
+		ssUDPPort: 51005,
+		clients:   map[string]int64{"172.20.10.2": time.Now().UnixMilli()},
+	}
+	raw := srv.statusJSON()
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		t.Fatalf("statusJSON unmarshal: %v", err)
+	}
+	if parsed["mode"] != "app_relay" || parsed["bindIP"] != "172.20.10.1" {
+		t.Fatalf("unexpected relay metadata: %#v", parsed)
+	}
+	lp, ok := parsed["loopbackPorts"].(map[string]any)
+	if !ok || int(lp["socks"].(float64)) != 51001 || int(lp["ssUDP"].(float64)) != 51005 {
+		t.Fatalf("missing loopbackPorts in relay JSON: %#v", parsed)
 	}
 }
 

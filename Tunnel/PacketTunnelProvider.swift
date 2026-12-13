@@ -19,6 +19,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let telemetryQueue = DispatchQueue(label: "my.ghostroute.ios.tunnel.telemetry", qos: .utility)
     private var telemetryReadSource: DispatchSourceRead?
     private var activeTunFd: Int32 = -1
+    private var telemetryFd: Int32 = -1
     private var activeUtunName: String = ""
     private var pushedRxPkts: UInt64 = 0
     private var pushedRxBytes: UInt64 = 0
@@ -290,7 +291,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 for _ in 0..<8 {
                     var clientAddr = sockaddr_in()
                     var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-                    var reqBuf = [UInt8](repeating: 0, count: 64)
+                    var reqBuf = [UInt8](repeating: 0, count: 2048)
                     let n = withUnsafeMutablePointer(to: &clientAddr) { ptr in
                         ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
                             recvfrom(fd, &reqBuf, reqBuf.count, 0, saPtr, &clientLen)
@@ -299,17 +300,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     if n <= 0 {
                         break
                     }
+                    let reqData = Data(reqBuf[0..<Int(n)])
+                    if reqData.first == UInt8(ascii: "{") {
+                        let capturedAddr = clientAddr
+                        let capturedLen = clientLen
+                        self.handleFeatureAppMessage(reqData) { [weak self] respData in
+                            guard let self, let respData else { return }
+                            self.sendTelemetryReply(respData, to: capturedAddr, addrLen: capturedLen, expectedFd: fd)
+                        }
+                        continue
+                    }
                     let payload = self.captureAndPersistStats()
                     guard let respData = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
                         continue
                     }
-                    _ = respData.withUnsafeBytes { raw in
-                        withUnsafePointer(to: &clientAddr) { ptr in
-                            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
-                                sendto(fd, raw.baseAddress, raw.count, 0, saPtr, clientLen)
-                            }
-                        }
-                    }
+                    self.sendTelemetryReply(respData, to: clientAddr, addrLen: clientLen, expectedFd: fd)
                 }
             }
             source.setCancelHandler {
@@ -317,6 +322,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
 
             stateLock.lock()
+            telemetryFd = fd
             telemetryReadSource = source
             stateLock.unlock()
             source.resume()
@@ -324,8 +330,25 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
+    private func sendTelemetryReply(_ data: Data, to addr: sockaddr_in, addrLen: socklen_t, expectedFd: Int32) {
+        stateLock.lock()
+        let activeFd = telemetryFd
+        stateLock.unlock()
+        guard activeFd == expectedFd, activeFd >= 0 else { return }
+
+        var mutableAddr = addr
+        _ = data.withUnsafeBytes { raw in
+            withUnsafePointer(to: &mutableAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    sendto(activeFd, raw.baseAddress, raw.count, 0, saPtr, addrLen)
+                }
+            }
+        }
+    }
+
     private func stopTelemetryServer() {
         stateLock.lock()
+        telemetryFd = -1
         let source = telemetryReadSource
         telemetryReadSource = nil
         stateLock.unlock()
