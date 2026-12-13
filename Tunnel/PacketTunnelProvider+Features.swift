@@ -162,10 +162,10 @@ extension PacketTunnelProvider {
             LanunStopSSH()
         }
 
+        let resolvedBackup = cachedResolved[next.id]
         let switched: Bool
         let failureDetail: String
         do {
-            let resolvedBackup = cachedResolved[next.id]
             let xrayJSON = try LanunXrayConfig.build(
                 profile: next,
                 socksPort: port,
