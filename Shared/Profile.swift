@@ -227,9 +227,9 @@ struct Profile: Identifiable, Codable, Equatable, Hashable {
     }
 
     static func normalizeTransport(_ raw: String) throws -> String {
-        switch raw {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "", "tcp", "raw": return "raw"
-        case "ws", "httpupgrade", "grpc", "xhttp": return raw
+        case "ws", "httpupgrade", "grpc", "xhttp": return raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         default: throw ProfileError.message("Unsupported transport: \(raw)")
         }
     }
@@ -347,6 +347,58 @@ struct Profile: Identifiable, Codable, Equatable, Hashable {
         }
     }
 
+    private static func parseURLComponentsTolerant(_ raw: String) -> URLComponents? {
+        if let comps = URLComponents(string: raw) {
+            return comps
+        }
+        var work = raw
+        var fragmentSuffix = ""
+        if let hashIdx = work.firstIndex(of: "#") {
+            let frag = String(work[work.index(after: hashIdx)...])
+            work = String(work[..<hashIdx])
+            fragmentSuffix = "#" + percentEscapeUnencoded(frag, allowed: .urlFragmentAllowed)
+        }
+        var querySuffix = ""
+        if let qIdx = work.firstIndex(of: "?") {
+            let q = String(work[work.index(after: qIdx)...])
+            work = String(work[..<qIdx])
+            querySuffix = "?" + percentEscapeUnencoded(q, allowed: .urlQueryAllowed)
+        }
+        return URLComponents(string: work + querySuffix + fragmentSuffix)
+    }
+
+    private static func percentEscapeUnencoded(_ s: String, allowed: CharacterSet) -> String {
+        let chars = Array(s.unicodeScalars)
+        var out = String()
+        out.reserveCapacity(s.count + 16)
+        var i = 0
+        while i < chars.count {
+            let scalar = chars[i]
+            if scalar == "%", i + 2 < chars.count,
+               isHexDigit(chars[i + 1]), isHexDigit(chars[i + 2]) {
+                out.unicodeScalars.append(scalar)
+                out.unicodeScalars.append(chars[i + 1])
+                out.unicodeScalars.append(chars[i + 2])
+                i += 3
+                continue
+            }
+            if allowed.contains(scalar) && scalar != "[" && scalar != "]" {
+                out.unicodeScalars.append(scalar)
+            } else {
+                for byte in scalar.utf8 {
+                    out += String(format: "%%%02X", byte)
+                }
+            }
+            i += 1
+        }
+        return out
+    }
+
+    private static func isHexDigit(_ scalar: UnicodeScalar) -> Bool {
+        let v = scalar.value
+        return (v >= 48 && v <= 57) || (v >= 65 && v <= 70) || (v >= 97 && v <= 102)
+    }
+
     private static func queryDict(from components: URLComponents) -> [String: String] {
         var dict: [String: String] = [:]
         for item in components.queryItems ?? [] {
@@ -424,7 +476,7 @@ struct Profile: Identifiable, Codable, Equatable, Hashable {
     }
 
     private static func parseVlessOrTrojan(_ link: String, scheme: String) throws -> Profile {
-        guard let comps = URLComponents(string: link) else {
+        guard let comps = parseURLComponentsTolerant(link) else {
             throw ProfileError.message("Invalid \(scheme.uppercased()) link.")
         }
         var params = queryDict(from: comps)
@@ -463,7 +515,7 @@ struct Profile: Identifiable, Codable, Equatable, Hashable {
         }
 
         let secDefault = isVless ? "none" : "tls"
-        let security = orEmpty(params["security"], secDefault)
+        let security = orEmpty(params["security"], secDefault).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let streamObj = try buildStreamSettings(transport: transport, security: security, params: params)
         if isVless && CustomPayload.isSupportedTransport(transport) {
             let pathValue = params["path"] ?? ""
@@ -493,7 +545,7 @@ struct Profile: Identifiable, Codable, Equatable, Hashable {
     }
 
     private static func parseShadowsocks(_ link: String) throws -> Profile {
-        let fullComps = URLComponents(string: link)
+        let fullComps = parseURLComponentsTolerant(link)
         let fragment = fullComps?.fragment ?? ""
 
         let afterScheme = String(link.dropFirst("ss://".count))
@@ -554,7 +606,7 @@ struct Profile: Identifiable, Codable, Equatable, Hashable {
     }
 
     private static func parseHysteria2(_ link: String) throws -> Profile {
-        guard let comps = URLComponents(string: link) else {
+        guard let comps = parseURLComponentsTolerant(link) else {
             throw ProfileError.message("Invalid Hysteria2 link.")
         }
         let params = queryDict(from: comps)
@@ -638,7 +690,7 @@ struct Profile: Identifiable, Codable, Equatable, Hashable {
     }
 
     private static func parseWireGuard(_ link: String) throws -> Profile {
-        guard let comps = URLComponents(string: link) else {
+        guard let comps = parseURLComponentsTolerant(link) else {
             throw ProfileError.message("Invalid WireGuard link.")
         }
         let params = queryDict(from: comps)
@@ -929,7 +981,9 @@ struct Profile: Identifiable, Codable, Equatable, Hashable {
         if let stream = data["streamSettings"] as? [String: Any] {
             f.security = stream["security"] as? String ?? "none"
             if let tSettings = stream["\(transport)Settings"] as? [String: Any] {
-                f.httpHost = tSettings["host"] as? String ?? ""
+                let directHost = tSettings["host"] as? String ?? ""
+                let headerHost = (tSettings["headers"] as? [String: Any])?["Host"] as? String ?? ""
+                f.httpHost = directHost.isEmpty ? headerHost : directHost
                 f.path = tSettings["path"] as? String ?? ""
                 f.serviceName = tSettings["serviceName"] as? String ?? ""
                 f.authority = tSettings["authority"] as? String ?? ""
@@ -1056,7 +1110,12 @@ struct Profile: Identifiable, Codable, Equatable, Hashable {
 }
 
 enum LanunXrayConfig {
-    static func build(profile: Profile, socksPort: Int, socksPassword: String) throws -> String {
+    static func build(
+        profile: Profile,
+        socksPort: Int,
+        socksPassword: String,
+        resolvedAddress: String? = nil
+    ) throws -> String {
         var inbound: [String: Any] = [
             "listen": "127.0.0.1",
             "port": socksPort,
@@ -1066,7 +1125,8 @@ enum LanunXrayConfig {
                 "accounts": [
                     ["user": "lanun", "pass": socksPassword]
                 ],
-                "udp": true
+                "udp": true,
+                "ip": "127.0.0.1"
             ]
         ]
 
@@ -1090,6 +1150,10 @@ enum LanunXrayConfig {
                 stream["tlsSettings"] = tls
                 outbound["streamSettings"] = stream
             }
+            let dialIP = resolvedAddress?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !dialIP.isEmpty {
+                outbound = applyingResolvedAddress(dialIP, to: outbound)
+            }
             root = [
                 "log": ["loglevel": "error"],
                 "inbounds": [inbound],
@@ -1098,6 +1162,64 @@ enum LanunXrayConfig {
         }
         let data = try JSONSerialization.data(withJSONObject: root, options: [])
         return String(data: data, encoding: .utf8) ?? "{}"
+    }
+
+    private static func applyingResolvedAddress(_ dialIP: String, to outbound: [String: Any]) -> [String: Any] {
+        var out = outbound
+        var originalAddr = ""
+
+        if var settings = out["settings"] as? [String: Any] {
+            if var vnext = settings["vnext"] as? [[String: Any]], !vnext.isEmpty {
+                originalAddr = (vnext[0]["address"] as? String) ?? ""
+                if !originalAddr.isEmpty && originalAddr != dialIP {
+                    vnext[0]["address"] = dialIP
+                    settings["vnext"] = vnext
+                    out["settings"] = settings
+                }
+            } else if var servers = settings["servers"] as? [[String: Any]], !servers.isEmpty {
+                originalAddr = (servers[0]["address"] as? String) ?? ""
+                if !originalAddr.isEmpty && originalAddr != dialIP {
+                    servers[0]["address"] = dialIP
+                    settings["servers"] = servers
+                    out["settings"] = settings
+                }
+            } else if let addr = settings["address"] as? String {
+                originalAddr = addr
+                if !originalAddr.isEmpty && originalAddr != dialIP {
+                    settings["address"] = dialIP
+                    out["settings"] = settings
+                }
+            }
+        }
+
+        guard !originalAddr.isEmpty && originalAddr != dialIP,
+              var stream = out["streamSettings"] as? [String: Any] else {
+            return out
+        }
+
+        let sec = (stream["security"] as? String ?? "").lowercased()
+        if sec == "tls" {
+            var tls = (stream["tlsSettings"] as? [String: Any]) ?? [:]
+            if ((tls["serverName"] as? String) ?? "").isEmpty {
+                tls["serverName"] = originalAddr
+                stream["tlsSettings"] = tls
+            }
+        }
+
+        let net = (stream["network"] as? String ?? "").lowercased()
+        if net == "ws" || net == "httpupgrade" || net == "xhttp" {
+            let key = "\(net)Settings"
+            var tSettings = (stream[key] as? [String: Any]) ?? [:]
+            let curHost = (tSettings["host"] as? String) ?? ""
+            let hdrHost = ((tSettings["headers"] as? [String: Any])?["Host"] as? String) ?? ""
+            if curHost.isEmpty && hdrHost.isEmpty {
+                tSettings["host"] = originalAddr
+                stream[key] = tSettings
+            }
+        }
+
+        out["streamSettings"] = stream
+        return out
     }
 
     static func tunnelYAML(socksPort: Int, socksPassword: String, isSsh: Bool) -> String {

@@ -62,6 +62,8 @@ struct HotspotView: View {
         .onReceive(statusPollTimer) { _ in
             if vpn.hotspotActive {
                 vpn.refreshHotspotStatus()
+            } else if vpn.isConnected && !vpn.hotspotPending {
+                vpn.discoverHotspotInterfaces(silent: true)
             }
         }
         .alert("Hotspot gateway IP", isPresented: $showManualIPSheet) {
@@ -216,6 +218,12 @@ struct HotspotView: View {
             }
 
             if vpn.isConnected {
+                if !vpn.hotspotOptions.contains(where: { $0.ip == "172.20.10.1" }) {
+                    actionButton("Start Personal Hotspot (172.20.10.1)") {
+                        AppGroup.hotspotStoppedHere = false
+                        vpn.startHotspotSharing(device: "bridge100", ip: "172.20.10.1")
+                    }
+                }
                 actionButton("Enter gateway IP") {
                     manualIPError = nil
                     manualIPInput = AppGroup.hotspotBindIP
@@ -388,14 +396,14 @@ struct HotspotView: View {
             .background(cardBackground(highlighted: false, radius: 16))
 
         case 1:
-            let socksLink = "socks5://\(vpn.hotspotBindIP):10808#LanunVPN-Hotspot"
+            let ssLink = androidShadowsocksURI()
             let pacURL = "http://\(vpn.hotspotBindIP):18080/proxy.pac"
             VStack(alignment: .leading, spacing: 12) {
-                Text("Scan in Proxya / Shadowrocket or copy the manual Wi-Fi proxy details into iOS Settings.")
+                Text("Scan in LanunVPN on a second iPhone (Nodes -> Scan QR) or copy the Wi-Fi proxy details into iOS Settings -> Wi-Fi -> Configure Proxy.")
                     .font(.system(size: 13))
                     .foregroundColor(Color(red: 0xD1 / 255, green: 0xE4 / 255, blue: 0xEF / 255))
 
-                if let qr = HotspotQRRenderer.makeImage(from: socksLink) {
+                if let qr = HotspotQRRenderer.makeImage(from: ssLink) {
                     HStack {
                         Spacer(minLength: 0)
                         Image(uiImage: qr)
@@ -410,9 +418,10 @@ struct HotspotView: View {
                     }
                 }
 
+                dataRow(label: "LanunVPN / Shadowsocks", value: ssLink, copyable: true)
+                dataRow(label: "Auto proxy URL (PAC)", value: pacURL, copyable: true)
                 dataRow(label: "HTTP proxy", value: "\(vpn.hotspotBindIP):10809", copyable: true)
                 dataRow(label: "SOCKS5", value: "\(vpn.hotspotBindIP):10808", copyable: true)
-                dataRow(label: "Auto proxy URL (PAC)", value: pacURL, copyable: true)
             }
             .padding(14)
             .background(cardBackground(highlighted: false, radius: 16))

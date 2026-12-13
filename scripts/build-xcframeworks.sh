@@ -65,6 +65,11 @@ echo "== Resolving Go modules and building liblanuncore.a =="
 cd "$ROOT_DIR/core"
 go mod tidy
 
+echo "== Running Go vet and core unit tests =="
+gofmt -l .
+go vet ./...
+go test -v -count=1 ./...
+
 mkdir -p "$BUILD_DIR/lanuncore-ios" "$BUILD_DIR/lanuncore-headers"
 CGO_ENABLED=1 \
 GOOS=ios \

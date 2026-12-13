@@ -69,6 +69,8 @@ final class VPNManager: ObservableObject {
     private var connectedSinceSampleCount: Int = 0
     private var isPollingStats: Bool = false
     private var utunBaselineOnly: Bool = false
+    private var lastObservedStatus: NEVPNStatus = .disconnected
+    private var userRequestedStop: Bool = false
 
     init() {
         profiles = AppGroup.loadProfiles()
@@ -387,6 +389,7 @@ final class VPNManager: ObservableObject {
     }
 
     func stopVPN() {
+        userRequestedStop = true
         (activeSession ?? manager?.connection)?.stopVPNTunnel()
     }
 
@@ -435,6 +438,7 @@ final class VPNManager: ObservableObject {
         let proto = (mgr.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
         proto.providerBundleIdentifier = AppGroup.tunnelBundleId
         proto.serverAddress = "\(profile.host):\(profile.port)"
+        proto.excludeLocalNetworks = true
 
         let encodedData = try JSONEncoder().encode(profile)
         let profileJSON = String(data: encodedData, encoding: .utf8) ?? "{}"
@@ -458,6 +462,7 @@ final class VPNManager: ObservableObject {
     }
 
     private func startVPN(profile: Profile, sshPassword: String) async {
+        userRequestedStop = false
         clearBanner()
         AppGroup.saveActiveProfile(profile)
         recordRecent(profile)
@@ -510,7 +515,7 @@ final class VPNManager: ObservableObject {
                 if self.manager == nil {
                     await self.loadTunnelManager()
                 }
-                self.applyStatus(conn.status)
+                self.applyStatus(conn.status, connection: conn)
             }
         }
     }
@@ -533,12 +538,15 @@ final class VPNManager: ObservableObject {
     }
 
     private func updateFromManager(_ mgr: NETunnelProviderManager) {
-        applyStatus(mgr.connection.status)
+        applyStatus(mgr.connection.status, connection: mgr.connection)
     }
 
-    private func applyStatus(_ status: NEVPNStatus) {
+    private func applyStatus(_ status: NEVPNStatus, connection: NEVPNConnection? = nil) {
+        let previousStatus = lastObservedStatus
+        lastObservedStatus = status
         vpnStatus = status
         if status == .connected {
+            userRequestedStop = false
             if tunnelStartedAt <= 0 {
                 tunnelStartedAt = Date().timeIntervalSince1970
             }
@@ -553,6 +561,9 @@ final class VPNManager: ObservableObject {
         } else {
             stopPollingStats()
             if status == .disconnected || status == .invalid {
+                let wasTrying = previousStatus == .connecting || previousStatus == .reasserting || previousStatus == .connected
+                let shouldReportError = (status == .disconnected && wasTrying && !userRequestedStop)
+                userRequestedStop = false
                 statusDetail = ""
                 exitCountry = ""
                 tunnelStartedAt = 0
@@ -565,6 +576,17 @@ final class VPNManager: ObservableObject {
                 fallbackTriedIds = []
                 AppGroup.saveHotspotStatusJSON("")
                 resetSessionTelemetry()
+
+                if shouldReportError, #available(iOS 16.0, *), let conn = connection ?? manager?.connection {
+                    conn.fetchLastDisconnectError { [weak self] error in
+                        guard let error else { return }
+                        let msg = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !msg.isEmpty else { return }
+                        Task { @MainActor [weak self] in
+                            self?.showBanner(msg, isError: true)
+                        }
+                    }
+                }
             }
         }
     }

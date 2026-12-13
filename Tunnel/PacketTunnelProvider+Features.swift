@@ -136,7 +136,7 @@ extension PacketTunnelProvider {
         let current = currentProfile
         let port = activeSocksPort
         let pass = activeSocksPassword
-        let vpnDns = activeVpnDns.isEmpty ? AppGroup.vpnDns : activeVpnDns
+        let cachedResolved = resolvedHostCache
         stateLock.unlock()
 
         guard let next = nextBackupProfile(), port > 0 else {
@@ -164,7 +164,13 @@ extension PacketTunnelProvider {
         let switched: Bool
         let failureDetail: String
         do {
-            let xrayJSON = try LanunXrayConfig.build(profile: next, socksPort: port, socksPassword: pass)
+            let resolvedBackup = cachedResolved[next.id]
+            let xrayJSON = try LanunXrayConfig.build(
+                profile: next,
+                socksPort: port,
+                socksPassword: pass,
+                resolvedAddress: resolvedBackup
+            )
             let assetPath = AppGroup.xrayAssetsURL.path
             let cCfg = strdup(xrayJSON)!
             let cAssets = strdup(assetPath)!

@@ -39,6 +39,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     var isSwitchingNode: Bool = false
     var healthEpoch: Int = 0
 
+    var resolvedHostCache: [UUID: String] = [:]
+
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         let config = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration ?? [:]
 
@@ -76,11 +78,29 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         DispatchQueue.global(qos: .userInitiated).async {
             do {
+                let resolvedServerIP = Self.resolveHostBeforeTunnel(profile.host)
+                var preResolvedMap: [UUID: String] = [:]
+                if let resolvedServerIP {
+                    preResolvedMap[profile.id] = resolvedServerIP
+                }
+                if AppGroup.autoSwitchEnabled {
+                    let extras = self.preResolveBackupHosts(excluding: profile.id)
+                    for (k, v) in extras where preResolvedMap[k] == nil {
+                        preResolvedMap[k] = v
+                    }
+                }
+                self.stateLock.lock()
+                self.resolvedHostCache = preResolvedMap
+                self.stateLock.unlock()
+
+                let excludedServerIP = resolvedServerIP ?? (Self.isIPLiteral(profile.host) ? Self.unbracketHost(profile.host) : nil)
+
                 let localPort: Int
                 if profile.isSsh {
                     let hostKey = "\(profile.host.lowercased()):\(profile.port)"
                     let expectedPin = profile.sshPin.isEmpty ? (AppGroup.getSshKnownHost(for: hostKey) ?? "") : profile.sshPin
-                    let cHost = strdup(profile.host)!
+                    let dialHost = resolvedServerIP ?? profile.host
+                    let cHost = strdup(dialHost)!
                     let cUser = strdup(profile.sshUsername)!
                     let cPass = strdup(sshPassword)!
                     let cPin = strdup(expectedPin)!
@@ -117,7 +137,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     localPort = p
                 } else {
                     localPort = try Self.allocateLoopbackPort()
-                    let xrayJSON = try LanunXrayConfig.build(profile: profile, socksPort: localPort, socksPassword: proxyPass)
+                    let xrayJSON = try LanunXrayConfig.build(
+                        profile: profile,
+                        socksPort: localPort,
+                        socksPassword: proxyPass,
+                        resolvedAddress: resolvedServerIP
+                    )
                     let assetPath = AppGroup.xrayAssetsURL.path
                     let cCfg = strdup(xrayJSON)!
                     let cAssets = strdup(assetPath)!
@@ -135,7 +160,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     }
                 }
 
-                let settings = Self.buildNetworkSettings(dnsServer: profile.isSsh ? "198.18.0.2" : vpnDns)
+                let settings = Self.buildNetworkSettings(
+                    dnsServer: profile.isSsh ? "198.18.0.2" : vpnDns,
+                    excludedServerIP: excludedServerIP
+                )
                 self.setTunnelNetworkSettings(settings) { err in
                     if let err {
                         LanunStopXray()
@@ -431,18 +459,133 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    static func buildNetworkSettings(dnsServer: String) -> NEPacketTunnelNetworkSettings {
-        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "198.18.0.1")
+    static func unbracketHost(_ host: String) -> String {
+        var clean = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.hasPrefix("[") && clean.hasSuffix("]") && clean.count >= 2 {
+            clean = String(clean.dropFirst().dropLast())
+        }
+        return clean
+    }
+
+    static func isIPLiteral(_ host: String) -> Bool {
+        let clean = unbracketHost(host)
+        var v4 = in_addr()
+        if inet_pton(AF_INET, clean, &v4) == 1 {
+            return true
+        }
+        var v6 = in6_addr()
+        return inet_pton(AF_INET6, clean, &v6) == 1
+    }
+
+    static func resolveHostBeforeTunnel(_ host: String) -> String? {
+        let clean = unbracketHost(host)
+        guard !clean.isEmpty, clean.caseInsensitiveCompare("localhost") != .orderedSame, !isIPLiteral(clean) else {
+            return nil
+        }
+
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+
+        var resPtr: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(clean, nil, &hints, &resPtr) == 0, let head = resPtr else {
+            return nil
+        }
+        defer { freeaddrinfo(head) }
+
+        var firstV6: String?
+        var cursor: UnsafeMutablePointer<addrinfo>? = head
+        while let cur = cursor {
+            if let sa = cur.pointee.ai_addr {
+                if cur.pointee.ai_family == AF_INET {
+                    var addr = sockaddr_in()
+                    memcpy(&addr, sa, MemoryLayout<sockaddr_in>.size)
+                    var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                    var sin = addr.sin_addr
+                    if inet_ntop(AF_INET, &sin, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                        return String(cString: buf)
+                    }
+                } else if cur.pointee.ai_family == AF_INET6 && firstV6 == nil {
+                    var addr = sockaddr_in6()
+                    memcpy(&addr, sa, MemoryLayout<sockaddr_in6>.size)
+                    var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                    var sin6 = addr.sin6_addr
+                    if inet_ntop(AF_INET6, &sin6, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil {
+                        firstV6 = String(cString: buf)
+                    }
+                }
+            }
+            cursor = cur.pointee.ai_next
+        }
+        return firstV6
+    }
+
+    private func preResolveBackupHosts(excluding primaryId: UUID) -> [UUID: String] {
+        let allProfiles = AppGroup.loadProfiles()
+        var byId: [UUID: Profile] = [:]
+        for p in allProfiles where p.supportsAutoSwitchFallback && p.id != primaryId {
+            byId[p.id] = p
+        }
+        let targets = AppGroup.fallbackProfileIds.compactMap { byId[$0] }.prefix(4)
+        guard !targets.isEmpty else { return [:] }
+
+        let lock = NSLock()
+        var resolved: [UUID: String] = [:]
+        let group = DispatchGroup()
+        for target in targets {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                if let ip = Self.resolveHostBeforeTunnel(target.host) {
+                    lock.lock()
+                    resolved[target.id] = ip
+                    lock.unlock()
+                }
+                group.leave()
+            }
+        }
+        _ = group.wait(timeout: .now() + 0.8)
+        return resolved
+    }
+
+    static func buildNetworkSettings(dnsServer: String, excludedServerIP: String? = nil) -> NEPacketTunnelNetworkSettings {
+        let remoteAddr: String
+        if let ex = excludedServerIP, !ex.isEmpty, !ex.contains(":"), ex != "127.0.0.1" {
+            remoteAddr = ex
+        } else {
+            remoteAddr = "198.18.0.1"
+        }
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: remoteAddr)
         settings.mtu = 1500
 
         let ipv4 = NEIPv4Settings(addresses: ["198.18.0.1"], subnetMasks: ["255.255.255.252"])
         ipv4.includedRoutes = [NEIPv4Route.default()]
-        ipv4.excludedRoutes = [NEIPv4Route(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0")]
+        var excludedV4: [NEIPv4Route] = [
+            NEIPv4Route(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0"),
+            NEIPv4Route(destinationAddress: "10.0.0.0", subnetMask: "255.0.0.0"),
+            NEIPv4Route(destinationAddress: "172.16.0.0", subnetMask: "255.240.0.0"),
+            NEIPv4Route(destinationAddress: "192.168.0.0", subnetMask: "255.255.0.0"),
+            NEIPv4Route(destinationAddress: "169.254.0.0", subnetMask: "255.255.0.0"),
+            NEIPv4Route(destinationAddress: "224.0.0.0", subnetMask: "240.0.0.0"),
+            NEIPv4Route(destinationAddress: "255.255.255.255", subnetMask: "255.255.255.255")
+        ]
+        if let ex = excludedServerIP, !ex.isEmpty, !ex.contains(":"), ex != "127.0.0.1" {
+            excludedV4.append(NEIPv4Route(destinationAddress: ex, subnetMask: "255.255.255.255"))
+        }
+        ipv4.excludedRoutes = excludedV4
         settings.ipv4Settings = ipv4
 
         let ipv6 = NEIPv6Settings(addresses: ["fd00:198:18::1"], networkPrefixLengths: [126])
         ipv6.includedRoutes = [NEIPv6Route.default()]
-        ipv6.excludedRoutes = [NEIPv6Route(destinationAddress: "::1", networkPrefixLength: NSNumber(value: 128))]
+        var excludedV6: [NEIPv6Route] = [
+            NEIPv6Route(destinationAddress: "::1", networkPrefixLength: NSNumber(value: 128)),
+            NEIPv6Route(destinationAddress: "fe80::", networkPrefixLength: NSNumber(value: 10)),
+            NEIPv6Route(destinationAddress: "fc00::", networkPrefixLength: NSNumber(value: 7)),
+            NEIPv6Route(destinationAddress: "ff00::", networkPrefixLength: NSNumber(value: 8))
+        ]
+        if let ex = excludedServerIP, !ex.isEmpty, ex.contains(":"), ex != "::1" {
+            excludedV6.append(NEIPv6Route(destinationAddress: ex, networkPrefixLength: NSNumber(value: 128)))
+        }
+        ipv6.excludedRoutes = excludedV6
         settings.ipv6Settings = ipv6
 
         let dns = NEDNSSettings(servers: [dnsServer])

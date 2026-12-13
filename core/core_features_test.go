@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
@@ -11,6 +12,8 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
@@ -312,6 +315,452 @@ func TestHotspotConfigPACAndPeerParsing(t *testing.T) {
 	ParseAcceptedPeerLine("2026/12/13 10:00:01 from udp:172.20.10.4:60000 accepted udp:8.8.8.8:53 [hs-ss -> tunnel]", 1000, clients)
 	if clients["172.20.10.2"] != 999 || clients["172.20.10.4"] != 1000 {
 		t.Fatalf("unexpected parsed clients map: %#v", clients)
+	}
+}
+
+func TestUpgradeBridgeContentLengthZeroAnd101Normalization(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	upPort := ln.Addr().(*net.TCPAddr).Port
+	errCh := make(chan error, 1)
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			errCh <- err
+			return
+		}
+		defer conn.Close()
+
+		r := bufio.NewReader(conn)
+		h1, err := readHTTPHead(r, maxUpgradeHeaderBytes)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		if !strings.HasPrefix(string(h1), "POST /cdn-cgi/trace HTTP/1.1\r\n") || !strings.Contains(string(h1), "Host: mcmc-my.metricelltestcloud.com") {
+			errCh <- io.ErrUnexpectedEOF
+			return
+		}
+		// Intermediate empty-body response (Content-Length: 0) must still advance to the 2nd response.
+		_, _ = conn.Write([]byte("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"))
+
+		h2, err := readHTTPHead(r, maxUpgradeHeaderBytes)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		s2 := string(h2)
+		if !strings.HasPrefix(s2, "CF-RAY /xvless-hup HTTP/1.1\r\n") || !strings.Contains(s2, "Host: media.lanun.online") {
+			errCh <- io.ErrShortBuffer
+			return
+		}
+		// Non-canonical 101 status & multi-value Connection header must be normalized for Xray httpupgrade.
+		_, _ = conn.Write([]byte("HTTP/1.1 101 \r\nConnection: keep-alive, Upgrade\r\nUpgrade: WebSocket\r\n\r\n"))
+		_, _ = io.Copy(conn, r)
+	}()
+
+	payloadTemplate := "POST /cdn-cgi/trace HTTP/1.1[crlf]Host: mcmc-my.metricelltestcloud.com[crlf][crlf][split]CF-RAY /xvless-hup HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf]"
+	rawConfig := map[string]any{
+		"outbounds": []any{
+			map[string]any{
+				"tag":      "proxy",
+				"protocol": "vless",
+				"settings": map[string]any{
+					"vnext": []any{
+						map[string]any{
+							"address": "127.0.0.1",
+							"port":    upPort,
+						},
+					},
+				},
+				"streamSettings": map[string]any{
+					"network":  "httpupgrade",
+					"security": "none",
+					"httpupgradeSettings": map[string]any{
+						"path": payloadTemplate,
+						"host": "media.lanun.online",
+					},
+				},
+			},
+		},
+	}
+	rawJSON, _ := json.Marshal(rawConfig)
+
+	rewrittenJSON, bridge, err := PrepareUpgradeBridge(string(rawJSON))
+	if err != nil {
+		t.Fatalf("PrepareUpgradeBridge failed: %v", err)
+	}
+	defer bridge.Close()
+
+	var parsed map[string]any
+	_ = json.Unmarshal([]byte(rewrittenJSON), &parsed)
+	ob := parsed["outbounds"].([]any)[0].(map[string]any)
+	hu := ob["streamSettings"].(map[string]any)["httpupgradeSettings"].(map[string]any)
+	uuidPath := hu["path"].(string)
+	vnext := ob["settings"].(map[string]any)["vnext"].([]any)[0].(map[string]any)
+	localPort := int(vnext["port"].(float64))
+
+	client, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(localPort)), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial local bridge: %v", err)
+	}
+	defer client.Close()
+
+	_, _ = client.Write([]byte("GET " + uuidPath + " HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"))
+
+	cr := bufio.NewReader(client)
+	resp, err := readHTTPHead(cr, maxUpgradeHeaderBytes)
+	if err != nil {
+		t.Fatalf("read normalized 101 from bridge: %v", err)
+	}
+	respStr := string(resp)
+	if !strings.HasPrefix(respStr, "HTTP/1.1 101 Switching Protocols\r\n") ||
+		!strings.Contains(respStr, "Upgrade: websocket\r\n") ||
+		!strings.Contains(respStr, "Connection: Upgrade\r\n") {
+		t.Fatalf("101 response was not canonicalized: %q", respStr)
+	}
+
+	_, _ = client.Write([]byte("eastel-ok"))
+	echo := make([]byte, 9)
+	if _, err := io.ReadFull(cr, echo); err != nil {
+		t.Fatalf("echo read failed: %v", err)
+	}
+	if string(echo) != "eastel-ok" {
+		t.Fatalf("unexpected echo payload: %q", string(echo))
+	}
+
+	select {
+	case srvErr := <-errCh:
+		t.Fatalf("upstream server error: %v", srvErr)
+	default:
+	}
+}
+
+func TestHotspotPeerAllowlistAndMultiProtocolProxy(t *testing.T) {
+	if _, ok := isAllowedHotspotPeer(&net.TCPAddr{IP: net.ParseIP("8.8.8.8"), Port: 1234}); ok {
+		t.Fatal("public IP must be rejected by hotspot peer filter")
+	}
+	for _, allowed := range []string{"172.20.10.2", "192.168.1.50", "10.0.0.9", "169.254.1.2", "127.0.0.1"} {
+		if _, ok := isAllowedHotspotPeer(&net.TCPAddr{IP: net.ParseIP(allowed), Port: 1234}); !ok {
+			t.Fatalf("expected %s to be allowed", allowed)
+		}
+	}
+
+	// Mock origin TCP + UDP echo + HTTP server
+	echoTCPLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("echo tcp listen: %v", err)
+	}
+	defer echoTCPLn.Close()
+	go func() {
+		for {
+			c, err := echoTCPLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+	echoTCPPort := echoTCPLn.Addr().(*net.TCPAddr).Port
+
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "lanun-http-ok:"+r.URL.Path)
+	}))
+	defer httpSrv.Close()
+	httpOriginAddr := strings.TrimPrefix(httpSrv.URL, "http://")
+
+	echoUDPLn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("echo udp listen: %v", err)
+	}
+	defer echoUDPLn.Close()
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, from, err := echoUDPLn.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			_, _ = echoUDPLn.WriteToUDP(buf[:n], from)
+		}
+	}()
+	echoUDPPort := echoUDPLn.LocalAddr().(*net.UDPAddr).Port
+
+	// Mock authenticated upstream SOCKS5 proxy ("lanun" / "upsecret")
+	upSocksLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("upstream socks listen: %v", err)
+	}
+	defer upSocksLn.Close()
+	go serveMockAuthSocks5(t, upSocksLn, "lanun", "upsecret")
+	upSocksPort := upSocksLn.Addr().(*net.TCPAddr).Port
+
+	srv, err := startHotspotProxyOnPorts("127.0.0.1", upSocksPort, "upsecret", hotspotPorts{})
+	if err != nil {
+		t.Fatalf("startHotspotProxyOnPorts failed: %v", err)
+	}
+	defer StopHotspotProxy()
+
+	// 1) SOCKS5 TCP CONNECT through hotspot -> upstream -> TCP echo
+	sConn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(srv.ports.socks)), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial hs socks: %v", err)
+	}
+	if err := socks5ClientHandshake(sConn, "", 0x01, "127.0.0.1", echoTCPPort, nil); err != nil {
+		sConn.Close()
+		t.Fatalf("hs socks CONNECT failed: %v", err)
+	}
+	_, _ = sConn.Write([]byte("socks-tcp-ok"))
+	sBuf := make([]byte, 12)
+	if _, err := io.ReadFull(sConn, sBuf); err != nil || string(sBuf) != "socks-tcp-ok" {
+		sConn.Close()
+		t.Fatalf("hs socks echo failed: %q %v", string(sBuf), err)
+	}
+	sConn.Close()
+
+	// 2) SOCKS5 UDP ASSOCIATE through hotspot -> upstream -> UDP echo
+	uCtrl, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(srv.ports.socks)), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial hs socks udp ctrl: %v", err)
+	}
+	var udpRelayPort int
+	if err := socks5ClientHandshake(uCtrl, "", 0x03, "0.0.0.0", 0, func(_ net.IP, port int) { udpRelayPort = port }); err != nil {
+		uCtrl.Close()
+		t.Fatalf("hs socks UDP ASSOCIATE failed: %v", err)
+	}
+	uSock, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: udpRelayPort})
+	if err != nil {
+		uCtrl.Close()
+		t.Fatalf("dial hs udp relay: %v", err)
+	}
+	aw, _ := encodeSocksAddr("127.0.0.1", echoUDPPort)
+	uReq := append(append([]byte{0, 0, 0}, aw...), []byte("socks-udp-ok")...)
+	_, _ = uSock.Write(uReq)
+	_ = uSock.SetReadDeadline(time.Now().Add(2 * time.Second))
+	uResp := make([]byte, 2048)
+	n, err := uSock.Read(uResp)
+	uSock.Close()
+	uCtrl.Close()
+	if err != nil || !bytes.Contains(uResp[:n], []byte("socks-udp-ok")) {
+		t.Fatalf("hs socks udp echo failed: n=%d err=%v", n, err)
+	}
+
+	// 3) HTTP CONNECT tunnel through hotspot -> upstream -> TCP echo
+	hConn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(srv.ports.http)), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial hs http: %v", err)
+	}
+	target := net.JoinHostPort("127.0.0.1", strconv.Itoa(echoTCPPort))
+	_, _ = hConn.Write([]byte("CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n\r\n"))
+	hBr := bufio.NewReader(hConn)
+	hRespHead, err := readHTTPHead(hBr, 4096)
+	if err != nil || !strings.Contains(string(hRespHead), "200 Connection Established") {
+		hConn.Close()
+		t.Fatalf("hs http CONNECT failed: %q %v", string(hRespHead), err)
+	}
+	_, _ = hConn.Write([]byte("http-connect-ok"))
+	hcBuf := make([]byte, 15)
+	if _, err := io.ReadFull(hBr, hcBuf); err != nil || string(hcBuf) != "http-connect-ok" {
+		hConn.Close()
+		t.Fatalf("hs http CONNECT echo failed: %q %v", string(hcBuf), err)
+	}
+	hConn.Close()
+
+	// 4) Plain HTTP proxy request through hotspot -> upstream -> httptest
+	pConn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(srv.ports.http)), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial hs plain http: %v", err)
+	}
+	_, _ = pConn.Write([]byte("GET http://" + httpOriginAddr + "/check HTTP/1.1\r\nHost: " + httpOriginAddr + "\r\nProxy-Connection: keep-alive\r\n\r\n"))
+	pBody, err := io.ReadAll(pConn)
+	pConn.Close()
+	if err != nil || !strings.Contains(string(pBody), "lanun-http-ok:/check") {
+		t.Fatalf("hs plain HTTP proxy failed: %q %v", string(pBody), err)
+	}
+
+	// 5) Shadowsocks AEAD aes-128-gcm TCP through hotspot -> upstream -> TCP echo
+	ssConn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(srv.ports.ss)), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial hs ss tcp: %v", err)
+	}
+	masterKey := evpBytesToKey([]byte(srv.password), ssKeySize)
+	ssW := &ssStreamWriter{w: ssConn, masterKey: masterKey}
+	dstWire, _ := encodeSocksAddr("127.0.0.1", echoTCPPort)
+	if _, err := ssW.Write(append(dstWire, []byte("ss-tcp-ok")...)); err != nil {
+		ssConn.Close()
+		t.Fatalf("ss tcp write failed: %v", err)
+	}
+	var srvSalt [ssSaltSize]byte
+	if _, err := io.ReadFull(ssConn, srvSalt[:]); err != nil {
+		ssConn.Close()
+		t.Fatalf("ss tcp salt read failed: %v", err)
+	}
+	ssAEAD, _ := newSSAEAD(masterKey, srvSalt[:])
+	ssR := &ssStreamReader{r: ssConn, aead: ssAEAD}
+	ssEcho := make([]byte, 9)
+	if _, err := io.ReadFull(ssR, ssEcho); err != nil || string(ssEcho) != "ss-tcp-ok" {
+		ssConn.Close()
+		t.Fatalf("ss tcp echo failed: %q %v", string(ssEcho), err)
+	}
+	ssConn.Close()
+
+	// 6) Shadowsocks AEAD aes-128-gcm UDP through hotspot -> upstream -> UDP echo
+	ssUDPClient, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: srv.ports.ss})
+	if err != nil {
+		t.Fatalf("dial hs ss udp: %v", err)
+	}
+	udpDstWire, _ := encodeSocksAddr("127.0.0.1", echoUDPPort)
+	plainUDP := append(udpDstWire, []byte("ss-udp-ok")...)
+	pktOut := make([]byte, ssSaltSize+len(plainUDP)+ssTagSize)
+	_, _ = io.ReadFull(rand.Reader, pktOut[:ssSaltSize])
+	uAEAD, _ := newSSAEAD(masterKey, pktOut[:ssSaltSize])
+	var zeroNonce [ssNonceSize]byte
+	uAEAD.Seal(pktOut[ssSaltSize:ssSaltSize], zeroNonce[:], plainUDP, nil)
+	_, _ = ssUDPClient.Write(pktOut)
+	_ = ssUDPClient.SetReadDeadline(time.Now().Add(2 * time.Second))
+	pktIn := make([]byte, 2048)
+	rn, err := ssUDPClient.Read(pktIn)
+	ssUDPClient.Close()
+	if err != nil || rn <= ssSaltSize+ssTagSize {
+		t.Fatalf("ss udp read failed: rn=%d err=%v", rn, err)
+	}
+	decAEAD, _ := newSSAEAD(masterKey, pktIn[:ssSaltSize])
+	decPlain, err := decAEAD.Open(nil, zeroNonce[:], pktIn[ssSaltSize:rn], nil)
+	if err != nil {
+		t.Fatalf("ss udp decrypt failed: %v", err)
+	}
+	_, _, gotUDPPayload, err := parseSocksAddrPacket(decPlain)
+	if err != nil || string(gotUDPPayload) != "ss-udp-ok" {
+		t.Fatalf("ss udp payload mismatch: %q %v", string(gotUDPPayload), err)
+	}
+
+	// 7) Status JSON reports active + clients + stops cleanly
+	status := GetHotspotStatusJSON()
+	if !strings.Contains(status, `"active":true`) || !strings.Contains(status, `"127.0.0.1"`) {
+		t.Fatalf("unexpected hotspot status JSON: %s", status)
+	}
+	StopHotspotProxy()
+	stopped := GetHotspotStatusJSON()
+	if !strings.Contains(stopped, `"active":false`) {
+		t.Fatalf("expected inactive hotspot after stop, got: %s", stopped)
+	}
+}
+
+func serveMockAuthSocks5(t *testing.T, ln net.Listener, expectedUser, expectedPass string) {
+	t.Helper()
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go func(conn net.Conn) {
+			defer conn.Close()
+			br := bufio.NewReader(conn)
+			var g [2]byte
+			if _, err := io.ReadFull(br, g[:]); err != nil {
+				return
+			}
+			m := make([]byte, int(g[1]))
+			if _, err := io.ReadFull(br, m); err != nil {
+				return
+			}
+			_, _ = conn.Write([]byte{0x05, 0x02})
+			var ah [2]byte
+			if _, err := io.ReadFull(br, ah[:]); err != nil {
+				return
+			}
+			ub := make([]byte, int(ah[1]))
+			if _, err := io.ReadFull(br, ub); err != nil {
+				return
+			}
+			var pl [1]byte
+			if _, err := io.ReadFull(br, pl[:]); err != nil {
+				return
+			}
+			pb := make([]byte, int(pl[0]))
+			if _, err := io.ReadFull(br, pb); err != nil {
+				return
+			}
+			if string(ub) != expectedUser || string(pb) != expectedPass {
+				_, _ = conn.Write([]byte{0x01, 0x01})
+				return
+			}
+			_, _ = conn.Write([]byte{0x01, 0x00})
+
+			var req [4]byte
+			if _, err := io.ReadFull(br, req[:]); err != nil {
+				return
+			}
+			dstHost, dstPort, err := readSocksAddrAfterATYP(br, req[3])
+			if err != nil {
+				return
+			}
+			switch req[1] {
+			case 0x01:
+				up, err := net.DialTimeout("tcp", net.JoinHostPort(dstHost, strconv.Itoa(dstPort)), 2*time.Second)
+				if err != nil {
+					_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+					return
+				}
+				defer up.Close()
+				_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+				_ = flushBuffered(br, up)
+				relayBiDir(conn, up)
+			case 0x03:
+				udpLn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+				if err != nil {
+					return
+				}
+				defer udpLn.Close()
+				p := udpLn.LocalAddr().(*net.UDPAddr).Port
+				_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, byte(p >> 8), byte(p)})
+				go func() {
+					buf := make([]byte, 64*1024)
+					for {
+						n, from, err := udpLn.ReadFromUDP(buf)
+						if err != nil {
+							return
+						}
+						if n <= 4 {
+							continue
+						}
+						h, pt, pay, err := parseSocksAddrPacket(buf[3:n])
+						if err != nil {
+							continue
+						}
+						dst, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.ParseIP(h), Port: pt})
+						if err != nil {
+							continue
+						}
+						_, _ = dst.Write(pay)
+						_ = dst.SetReadDeadline(time.Now().Add(2 * time.Second))
+						rb := make([]byte, 4096)
+						rn, err := dst.Read(rb)
+						dst.Close()
+						if err != nil {
+							continue
+						}
+						aw, _ := encodeSocksAddr(h, pt)
+						out := append(append([]byte{0, 0, 0}, aw...), rb[:rn]...)
+						_, _ = udpLn.WriteToUDP(out, from)
+					}
+				}()
+				var tmp [64]byte
+				for {
+					if _, err := conn.Read(tmp[:]); err != nil {
+						return
+					}
+				}
+			}
+		}(c)
 	}
 }
 

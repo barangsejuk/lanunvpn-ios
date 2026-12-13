@@ -494,7 +494,8 @@ func (b *upgradeBridge) relay(xrayConn net.Conn) {
 		statusCode, chunked, contentLength := parseResponseMeta(respHead)
 		if statusCode == 101 {
 			_ = upConn.SetReadDeadline(time.Time{})
-			if err := writeAll(xrayConn, respHead); err != nil {
+			normalized101 := normalize101ResponseHead(respHead)
+			if err := writeAll(xrayConn, normalized101); err != nil {
 				return
 			}
 			if buffered := ur.Buffered(); buffered > 0 {
@@ -517,12 +518,14 @@ func (b *upgradeBridge) relay(xrayConn net.Conn) {
 			}
 			continue
 		}
-		if contentLength > 0 {
+		if contentLength >= 0 {
 			if contentLength > maxUpgradeBodyDrain {
 				return
 			}
-			if _, err := io.CopyN(io.Discard, ur, contentLength); err != nil {
-				return
+			if contentLength > 0 {
+				if _, err := io.CopyN(io.Discard, ur, contentLength); err != nil {
+					return
+				}
 			}
 			continue
 		}
@@ -596,6 +599,47 @@ func parseLocalUpgradeRequest(head []byte) (path string, wsKey string) {
 	return path, wsKey
 }
 
+// normalize101ResponseHead ensures downstream Xray httpupgrade/ws readers receive
+// canonical 101 headers ("101 Switching Protocols", Upgrade: websocket, Connection: Upgrade).
+func normalize101ResponseHead(head []byte) []byte {
+	trimmed := strings.TrimSuffix(string(head), "\r\n\r\n")
+	lines := strings.Split(trimmed, "\r\n")
+	if len(lines) == 0 {
+		return head
+	}
+	out := make([]string, 0, len(lines)+2)
+	out = append(out, "HTTP/1.1 101 Switching Protocols")
+	sawUpgrade := false
+	sawConnection := false
+	for _, line := range lines[1:] {
+		if line == "" {
+			continue
+		}
+		k, _, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(k))
+		switch key {
+		case "upgrade":
+			out = append(out, "Upgrade: websocket")
+			sawUpgrade = true
+		case "connection":
+			out = append(out, "Connection: Upgrade")
+			sawConnection = true
+		default:
+			out = append(out, line)
+		}
+	}
+	if !sawUpgrade {
+		out = append(out, "Upgrade: websocket")
+	}
+	if !sawConnection {
+		out = append(out, "Connection: Upgrade")
+	}
+	return []byte(strings.Join(out, "\r\n") + "\r\n\r\n")
+}
+
 func parseResponseMeta(head []byte) (status int, chunked bool, contentLength int64) {
 	lines := strings.Split(string(head), "\r\n")
 	if len(lines) == 0 {
@@ -658,8 +702,23 @@ func drainChunkedBody(r *bufio.Reader, limit int64) error {
 		if total > limit {
 			return errors.New("response body exceeds limit")
 		}
-		if _, err := io.CopyN(io.Discard, r, sz+2); err != nil {
+		if _, err := io.CopyN(io.Discard, r, sz); err != nil {
 			return err
+		}
+		b1, err := r.ReadByte()
+		if err != nil {
+			return err
+		}
+		if b1 == '\r' {
+			b2, err := r.ReadByte()
+			if err != nil {
+				return err
+			}
+			if b2 != '\n' {
+				_ = r.UnreadByte()
+			}
+		} else if b1 != '\n' {
+			return errors.New("malformed chunk terminator")
 		}
 	}
 }

@@ -134,7 +134,7 @@ extension VPNManager {
         }
     }
 
-    func discoverHotspotInterfaces() {
+    func discoverHotspotInterfaces(silent: Bool = false) {
         guard isConnected else {
             hotspotOptions = []
             hotspotStatusText = "Connect to the VPN first, then open VPN Hotspot."
@@ -142,10 +142,14 @@ extension VPNManager {
         }
         guard !hotspotActive && !hotspotPending else { return }
 
-        hotspotDetecting = true
-        hotspotStatusText = "Detecting hotspot..."
+        if !silent {
+            hotspotDetecting = true
+            hotspotStatusText = "Detecting hotspot..."
+        }
         let found = enumerateHotspotInterfaces()
-        hotspotDetecting = false
+        if !silent {
+            hotspotDetecting = false
+        }
         hotspotOptions = found
 
         let likely = found.filter(\.isLikelyAp)
@@ -154,7 +158,7 @@ extension VPNManager {
             return
         }
         if found.isEmpty {
-            hotspotStatusText = "Hotspot IP not found. Turn on Personal Hotspot or enter this iPhone's gateway IP."
+            hotspotStatusText = "Turn on Personal Hotspot. Start proxy on 172.20.10.1 or connect the other device so iOS brings up bridge100."
         } else {
             hotspotStatusText = "Choose the hotspot IP."
         }
