@@ -163,6 +163,29 @@ extension PacketTunnelProvider {
         }
 
         let resolvedBackup = cachedResolved[next.id]
+        let backupHosts = LanunXrayConfig.extractOutboundHosts(from: next)
+        var backupResolvedMap: [String: String] = [:]
+        var backupExcludedIPs: [String] = []
+        if let resolvedBackup, !resolvedBackup.isEmpty {
+            let cleanPrimary = Self.unbracketHost(next.host).lowercased()
+            if !cleanPrimary.isEmpty {
+                backupResolvedMap[cleanPrimary] = resolvedBackup
+            }
+            backupExcludedIPs.append(resolvedBackup)
+        }
+        for host in backupHosts {
+            let clean = Self.unbracketHost(host)
+            if Self.isIPLiteral(clean) {
+                if !backupExcludedIPs.contains(clean) {
+                    backupExcludedIPs.append(clean)
+                }
+            } else if let mapped = backupResolvedMap[clean.lowercased()] {
+                if !backupExcludedIPs.contains(mapped) {
+                    backupExcludedIPs.append(mapped)
+                }
+            }
+        }
+
         let switched: Bool
         let failureDetail: String
         do {
@@ -170,7 +193,9 @@ extension PacketTunnelProvider {
                 profile: next,
                 socksPort: port,
                 socksPassword: pass,
-                resolvedAddress: resolvedBackup
+                vpnDns: vpnDns,
+                resolvedAddress: resolvedBackup,
+                resolvedHosts: backupResolvedMap
             )
             let assetPath = AppGroup.xrayAssetsURL.path
             let cCfg = strdup(xrayJSON)!
@@ -212,9 +237,8 @@ extension PacketTunnelProvider {
             return
         }
 
-        if wasSsh {
-            let excluded = resolvedBackup ?? (Self.isIPLiteral(next.host) ? Self.unbracketHost(next.host) : nil)
-            let updatedSettings = Self.buildNetworkSettings(dnsServer: vpnDns, excludedServerIP: excluded)
+        if wasSsh || !backupExcludedIPs.isEmpty {
+            let updatedSettings = Self.buildNetworkSettings(dnsServer: vpnDns, excludedServerIPs: backupExcludedIPs)
             setTunnelNetworkSettings(updatedSettings, completionHandler: nil)
         }
 

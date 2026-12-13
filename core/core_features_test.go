@@ -829,3 +829,142 @@ func generateSelfSignedCert(t *testing.T, host string) tls.Certificate {
 		PrivateKey:  key,
 	}
 }
+
+func TestCustomHTTPUpgradePostSplit(t *testing.T) {
+	rawPath := "POST /cdn-cgi/trace HTTP/1.1[crlf]Host: mcmc-my.metricelltestcloud.com[crlf][crlf][split]CF-RAY /xvless-hup HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf]"
+	if err := ValidateCustomPayload("httpupgrade", "none", nil, "media.lanun.online", rawPath); err != nil {
+		t.Fatalf("ValidateCustomPayload failed: %v", err)
+	}
+	chunks, err := BuildCustomPayload(rawPath, "media.lanun.online", "", false)
+	if err != nil {
+		t.Fatalf("BuildCustomPayload failed: %v", err)
+	}
+	if len(chunks) != 2 {
+		t.Fatalf("expected 2 split chunks, got %d: %#v", len(chunks), chunks)
+	}
+	if !strings.HasPrefix(chunks[0], "POST /cdn-cgi/trace HTTP/1.1\r\nHost: mcmc-my.metricelltestcloud.com\r\n\r\n") {
+		t.Fatalf("unexpected chunk 0: %q", chunks[0])
+	}
+	if !strings.Contains(chunks[1], "CF-RAY /xvless-hup HTTP/1.1\r\n") ||
+		!strings.Contains(chunks[1], "Host: media.lanun.online\r\n") ||
+		!strings.Contains(chunks[1], "Upgrade: websocket\r\n") ||
+		!strings.Contains(chunks[1], "Connection: Upgrade\r\n") {
+		t.Fatalf("unexpected chunk 1: %q", chunks[1])
+	}
+
+	upstreamLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen upstream: %v", err)
+	}
+	defer upstreamLn.Close()
+
+	upPort := upstreamLn.Addr().(*net.TCPAddr).Port
+	errCh := make(chan error, 1)
+	go func() {
+		conn, err := upstreamLn.Accept()
+		if err != nil {
+			errCh <- err
+			return
+		}
+		defer conn.Close()
+		br := bufio.NewReader(conn)
+		req1, err := readHTTPHead(br, maxUpgradeHeaderBytes)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		if !strings.Contains(string(req1), "POST /cdn-cgi/trace HTTP/1.1") {
+			errCh <- io.ErrUnexpectedEOF
+			return
+		}
+		req2, err := readHTTPHead(br, maxUpgradeHeaderBytes)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		if !strings.Contains(string(req2), "CF-RAY /xvless-hup HTTP/1.1") {
+			errCh <- io.ErrUnexpectedEOF
+			return
+		}
+		body := "fl=1\n"
+		resp1 := "HTTP/1.1 200 OK\r\nContent-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body
+		resp2 := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+		if err := writeAll(conn, []byte(resp1+resp2)); err != nil {
+			errCh <- err
+			return
+		}
+		var echo [4]byte
+		if _, err := io.ReadFull(br, echo[:]); err != nil {
+			errCh <- err
+			return
+		}
+		_, err = conn.Write(echo[:])
+		errCh <- err
+	}()
+
+	cfgObj := map[string]any{
+		"inbounds": []any{map[string]any{
+			"tag":      "lanun-in",
+			"listen":   "127.0.0.1",
+			"port":     10808,
+			"protocol": "socks",
+		}},
+		"outbounds": []any{map[string]any{
+			"tag":      "proxy",
+			"protocol": "vless",
+			"settings": map[string]any{
+				"vnext": []any{map[string]any{
+					"address": "127.0.0.1",
+					"port":    upPort,
+					"users":   []any{map[string]any{"id": "f6609fa7-b080-4a51-a931-aeef64c38e5b", "encryption": "none"}},
+				}},
+			},
+			"streamSettings": map[string]any{
+				"network":  "httpupgrade",
+				"security": "none",
+				"httpupgradeSettings": map[string]any{
+					"path": rawPath,
+					"host": "media.lanun.online",
+				},
+			},
+		}},
+	}
+	rawCfg, _ := json.Marshal(cfgObj)
+	effectiveCfg, bridge, err := PrepareUpgradeBridge(string(rawCfg))
+	if err != nil || bridge == nil {
+		t.Fatalf("PrepareUpgradeBridge failed: err=%v bridge=%v", err, bridge)
+	}
+	defer bridge.Close()
+
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(effectiveCfg), &parsed); err != nil {
+		t.Fatalf("unmarshal effectiveCfg: %v", err)
+	}
+	ob := parsed["outbounds"].([]any)[0].(map[string]any)
+	hu := ob["streamSettings"].(map[string]any)["httpupgradeSettings"].(map[string]any)
+	uuidPath := hu["path"].(string)
+
+	c, err := net.DialTimeout("tcp", bridge.listener.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial bridge: %v", err)
+	}
+	defer c.Close()
+	_, _ = c.Write([]byte("GET " + uuidPath + " HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"))
+	cr := bufio.NewReader(c)
+	head101, err := readHTTPHead(cr, maxUpgradeHeaderBytes)
+	if err != nil {
+		t.Fatalf("read normalized 101: %v", err)
+	}
+	if !strings.HasPrefix(string(head101), "HTTP/1.1 101 Switching Protocols") {
+		t.Fatalf("unexpected 101 head: %q", string(head101))
+	}
+	_, _ = c.Write([]byte("PING"))
+	var pong [4]byte
+	if _, err := io.ReadFull(cr, pong[:]); err != nil || string(pong[:]) != "PING" {
+		t.Fatalf("relay echo failed: %q err=%v", string(pong[:]), err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("upstream failed: %v", err)
+	}
+}
+

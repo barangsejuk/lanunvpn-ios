@@ -15,6 +15,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private static let utunOptIncIfdataStatsOut: Int32 = 5
 
     private var tunnelThread: Thread?
+    private var packetFlowBridge: PacketFlowBridge?
+    private var isStoppingTunnel: Bool = false
     private var statsTimer: DispatchSourceTimer?
     private let telemetryQueue = DispatchQueue(label: "my.ghostroute.ios.tunnel.telemetry", qos: .utility)
     private var telemetryReadSource: DispatchSourceRead?
@@ -64,6 +66,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let proxyPass = UUID().uuidString
 
         stateLock.lock()
+        isStoppingTunnel = false
         activeTunFd = -1
         activeUtunName = ""
         pushedRxPkts = 0
@@ -79,7 +82,33 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                let resolvedServerIP = Self.resolveHostBeforeTunnel(profile.host)
+                let candidateHosts = ([profile.host] + LanunXrayConfig.extractOutboundHosts(from: profile))
+                    .reduce(into: [String]()) { acc, raw in
+                        let clean = Self.unbracketHost(raw)
+                        if !clean.isEmpty,
+                           clean.caseInsensitiveCompare("localhost") != .orderedSame,
+                           !acc.contains(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) {
+                            acc.append(clean)
+                        }
+                    }
+
+                var resolvedHostMap: [String: String] = [:]
+                var excludedServerIPs: [String] = []
+                for host in candidateHosts {
+                    if Self.isIPLiteral(host) {
+                        if !excludedServerIPs.contains(host) {
+                            excludedServerIPs.append(host)
+                        }
+                    } else if let ip = Self.resolveHostBeforeTunnel(host) {
+                        resolvedHostMap[host.lowercased()] = ip
+                        if !excludedServerIPs.contains(ip) {
+                            excludedServerIPs.append(ip)
+                        }
+                    }
+                }
+
+                let primaryCleanHost = Self.unbracketHost(profile.host).lowercased()
+                let resolvedServerIP = resolvedHostMap[primaryCleanHost] ?? Self.resolveHostBeforeTunnel(profile.host)
                 var preResolvedMap: [UUID: String] = [:]
                 if let resolvedServerIP {
                     preResolvedMap[profile.id] = resolvedServerIP
@@ -93,8 +122,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.stateLock.lock()
                 self.resolvedHostCache = preResolvedMap
                 self.stateLock.unlock()
-
-                let excludedServerIP = resolvedServerIP ?? (Self.isIPLiteral(profile.host) ? Self.unbracketHost(profile.host) : nil)
 
                 let localPort: Int
                 if profile.isSsh {
@@ -142,7 +169,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         profile: profile,
                         socksPort: localPort,
                         socksPassword: proxyPass,
-                        resolvedAddress: resolvedServerIP
+                        vpnDns: vpnDns,
+                        resolvedAddress: resolvedServerIP,
+                        resolvedHosts: resolvedHostMap
                     )
                     let assetPath = AppGroup.xrayAssetsURL.path
                     let cCfg = strdup(xrayJSON)!
@@ -163,7 +192,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
                 let settings = Self.buildNetworkSettings(
                     dnsServer: profile.isSsh ? "198.18.0.2" : vpnDns,
-                    excludedServerIP: excludedServerIP
+                    excludedServerIPs: excludedServerIPs
                 )
                 self.setTunnelNetworkSettings(settings) { err in
                     if let err {
@@ -173,40 +202,59 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         return
                     }
 
-                    guard let tunFd = TunFdFinder.findUtunFileDescriptor(packetFlow: self.packetFlow) else {
+                    guard let bridge = PacketFlowBridge(packetFlow: self.packetFlow), bridge.tunnelFd >= 0 else {
                         LanunStopXray()
                         LanunStopSSH()
                         completionHandler(NSError(domain: "my.ghostroute.ios.tunnel", code: 2, userInfo: [
-                            NSLocalizedDescriptionKey: "Could not locate iOS utun file descriptor."
+                            NSLocalizedDescriptionKey: "Could not create packet flow socket bridge."
                         ]))
                         return
                     }
 
-                    let utunName = Self.resolveUtunName(fd: tunFd)
+                    let activeUtun = TunFdFinder.findActiveUtun(matchingAddress: "198.18.0.1")
+                    let utunFd = activeUtun?.fd ?? -1
+                    let utunName = (activeUtun?.name.isEmpty == false) ? activeUtun!.name : "flow"
                     let yaml = LanunXrayConfig.tunnelYAML(socksPort: localPort, socksPassword: proxyPass, isSsh: profile.isSsh)
                     let worker = Thread {
                         let bytes = Array(yaml.utf8)
-                        _ = bytes.withUnsafeBufferPointer { buf in
-                            hev_socks5_tunnel_main_from_str(buf.baseAddress, UInt32(buf.count), tunFd)
+                        let rc = bytes.withUnsafeBufferPointer { buf -> Int32 in
+                            guard let base = buf.baseAddress else { return -1 }
+                            return hev_socks5_tunnel_main_from_str(base, UInt32(buf.count), bridge.tunnelFd)
                         }
+                        bridge.closeTunnelFd()
+                        self.stateLock.lock()
+                        let stopping = self.isStoppingTunnel
+                        if !stopping && rc != 0 {
+                            self.activeDetail = "Packet tunnel engine exited (\(rc))"
+                        }
+                        self.stateLock.unlock()
                     }
                     worker.name = "LanunVPN-HevTunnel"
-                    worker.start()
 
                     self.stateLock.lock()
+                    self.packetFlowBridge = bridge
                     self.tunnelThread = worker
-                    self.activeTunFd = tunFd
+                    self.activeTunFd = utunFd
                     self.activeUtunName = utunName
                     self.stateLock.unlock()
 
+                    worker.start()
+                    bridge.start()
+
                     self.startTelemetryServer()
                     self.startStatsTimer()
-                    self.probeCountry(port: localPort, password: proxyPass, attemptsLeft: 2)
                     self.configureFeaturesForTunnelStart(
                         profile: profile,
                         socksPort: localPort,
                         socksPass: proxyPass,
                         vpnDns: vpnDns
+                    )
+                    self.probeConnectivityAndCountry(
+                        profileId: profile.id,
+                        port: localPort,
+                        password: proxyPass,
+                        isSsh: profile.isSsh,
+                        attemptsLeft: 2
                     )
                     completionHandler(nil)
                 }
@@ -223,6 +271,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         stopStatsTimer()
         stopTelemetryServer()
         stateLock.lock()
+        isStoppingTunnel = true
+        let bridge = packetFlowBridge
+        packetFlowBridge = nil
         activeTunFd = -1
         activeUtunName = ""
         pushedRxPkts = 0
@@ -230,6 +281,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         pushedTxPkts = 0
         pushedTxBytes = 0
         stateLock.unlock()
+        bridge?.stop()
         AppGroup.clearTelemetrySnapshot()
         hev_socks5_tunnel_quit()
         DispatchQueue.global(qos: .userInitiated).async {
@@ -241,6 +293,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 if !alive { break }
                 Thread.sleep(forTimeInterval: 0.05)
             }
+            bridge?.closeTunnelFd()
             LanunStopXray()
             LanunStopSSH()
             self.stateLock.lock()
@@ -459,6 +512,41 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return String(cString: buf)
     }
 
+    func probeConnectivityAndCountry(profileId: UUID, port: Int, password: String, isSsh: Bool, attemptsLeft: Int) {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.35) {
+            let cPass = strdup(password)!
+            let latencyMs = LanunProbeConnectivity(Int32(port), cPass)
+            free(cPass)
+
+            self.stateLock.lock()
+            let sameSession = !self.isStoppingTunnel
+                && !self.isSwitchingNode
+                && self.currentProfile?.id == profileId
+                && !self.activeDetail.hasPrefix("Packet tunnel engine exited")
+            if sameSession {
+                if latencyMs >= 0 {
+                    self.activeDetail = isSsh ? "SSH connected \u{00B7} \(latencyMs) ms" : "VPN connected \u{00B7} \(latencyMs) ms"
+                } else if attemptsLeft <= 0 {
+                    self.activeDetail = "Connected to tunnel \u{00B7} proxy unreachable"
+                }
+            }
+            self.stateLock.unlock()
+
+            if latencyMs < 0 && sameSession && attemptsLeft > 0 {
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.5) {
+                    self.probeConnectivityAndCountry(
+                        profileId: profileId,
+                        port: port,
+                        password: password,
+                        isSsh: isSsh,
+                        attemptsLeft: attemptsLeft - 1
+                    )
+                }
+            }
+        }
+        probeCountry(port: port, password: password, attemptsLeft: 2)
+    }
+
     func probeCountry(port: Int, password: String, attemptsLeft: Int) {
         DispatchQueue.global(qos: .utility).async {
             let cPass = strdup(password)!
@@ -571,14 +659,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     static func buildNetworkSettings(dnsServer: String, excludedServerIP: String? = nil) -> NEPacketTunnelNetworkSettings {
-        let remoteAddr: String
-        if let ex = excludedServerIP, !ex.isEmpty, !ex.contains(":"), ex != "127.0.0.1" {
-            remoteAddr = ex
-        } else {
-            remoteAddr = "198.18.0.1"
+        let extras = excludedServerIP.map { [$0] } ?? []
+        return buildNetworkSettings(dnsServer: dnsServer, excludedServerIPs: extras)
+    }
+
+    static func buildNetworkSettings(dnsServer: String, excludedServerIPs: [String]) -> NEPacketTunnelNetworkSettings {
+        var cleanIPs: [String] = []
+        for raw in excludedServerIPs {
+            let ex = unbracketHost(raw)
+            if !ex.isEmpty, ex != "127.0.0.1", ex != "::1", !cleanIPs.contains(ex) {
+                cleanIPs.append(ex)
+            }
         }
+
+        let remoteAddr = cleanIPs.first(where: { !$0.contains(":") }) ?? "198.18.0.10"
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: remoteAddr)
-        settings.mtu = 1500
+        settings.mtu = 1400
 
         let ipv4 = NEIPv4Settings(addresses: ["198.18.0.1"], subnetMasks: ["255.255.255.252"])
         ipv4.includedRoutes = [NEIPv4Route.default()]
@@ -591,7 +687,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             NEIPv4Route(destinationAddress: "224.0.0.0", subnetMask: "240.0.0.0"),
             NEIPv4Route(destinationAddress: "255.255.255.255", subnetMask: "255.255.255.255")
         ]
-        if let ex = excludedServerIP, !ex.isEmpty, !ex.contains(":"), ex != "127.0.0.1" {
+        for ex in cleanIPs where !ex.contains(":") {
             excludedV4.append(NEIPv4Route(destinationAddress: ex, subnetMask: "255.255.255.255"))
         }
         ipv4.excludedRoutes = excludedV4
@@ -605,7 +701,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             NEIPv6Route(destinationAddress: "fc00::", networkPrefixLength: NSNumber(value: 7)),
             NEIPv6Route(destinationAddress: "ff00::", networkPrefixLength: NSNumber(value: 8))
         ]
-        if let ex = excludedServerIP, !ex.isEmpty, ex.contains(":"), ex != "::1" {
+        for ex in cleanIPs where ex.contains(":") {
             excludedV6.append(NEIPv6Route(destinationAddress: ex, networkPrefixLength: NSNumber(value: 128)))
         }
         ipv6.excludedRoutes = excludedV6

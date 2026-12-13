@@ -1110,13 +1110,90 @@ struct Profile: Identifiable, Codable, Equatable, Hashable {
 }
 
 enum LanunXrayConfig {
+    static func extractOutboundHosts(from profile: Profile) -> [String] {
+        var hosts: [String] = []
+        func appendHost(_ raw: String?) {
+            let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let clean = trimmed.hasPrefix("[") && trimmed.hasSuffix("]") && trimmed.count >= 2
+                ? String(trimmed.dropFirst().dropLast())
+                : trimmed
+            guard !clean.isEmpty,
+                  clean.caseInsensitiveCompare("localhost") != .orderedSame,
+                  clean != "127.0.0.1",
+                  clean != "::1",
+                  !hosts.contains(clean) else {
+                return
+            }
+            hosts.append(clean)
+        }
+
+        if !profile.isCustom {
+            appendHost(profile.host)
+            return hosts
+        }
+
+        let root = profile.dataDictionary()
+        guard let outbounds = root["outbounds"] as? [[String: Any]] else {
+            appendHost(profile.host)
+            return hosts
+        }
+        for outbound in outbounds {
+            guard let settings = outbound["settings"] as? [String: Any] else { continue }
+            if let vnext = settings["vnext"] as? [[String: Any]] {
+                for entry in vnext {
+                    appendHost(entry["address"] as? String)
+                }
+            }
+            if let servers = settings["servers"] as? [[String: Any]] {
+                for entry in servers {
+                    appendHost(entry["address"] as? String)
+                }
+            }
+            if let directAddr = settings["address"] as? String {
+                appendHost(directAddr)
+            }
+        }
+        return hosts
+    }
+
     static func build(
         profile: Profile,
         socksPort: Int,
         socksPassword: String,
-        resolvedAddress: String? = nil
+        vpnDns: String = "1.1.1.1",
+        resolvedAddress: String? = nil,
+        resolvedHosts: [String: String] = [:]
     ) throws -> String {
-        var inbound: [String: Any] = [
+        let trimmedDns = vpnDns.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanDns = trimmedDns.isEmpty ? "1.1.1.1" : trimmedDns
+        let tcpPrimaryDns = (cleanDns.contains(":") && !cleanDns.hasPrefix("["))
+            ? "tcp://[\(cleanDns)]"
+            : "tcp://\(cleanDns)"
+        var dnsServers: [String] = [tcpPrimaryDns]
+        if cleanDns != "1.1.1.1" {
+            dnsServers.append("tcp://1.1.1.1")
+        }
+        dnsServers.append("tcp://8.8.8.8")
+
+        let dnsConfig: [String: Any] = [
+            "servers": dnsServers,
+            "queryStrategy": "UseIP"
+        ]
+        let dnsRule: [String: Any] = [
+            "type": "field",
+            "inboundTag": ["lanun-in"],
+            "network": "udp",
+            "port": "53",
+            "outboundTag": "dns-out"
+        ]
+        let dnsOutbound: [String: Any] = [
+            "tag": "dns-out",
+            "protocol": "dns"
+        ]
+
+        let inbound: [String: Any] = [
+            "tag": "lanun-in",
             "listen": "127.0.0.1",
             "port": socksPort,
             "protocol": "socks",
@@ -1127,20 +1204,53 @@ enum LanunXrayConfig {
                 ],
                 "udp": true,
                 "ip": "127.0.0.1"
-            ]
-        ]
-
-        var root: [String: Any]
-        if profile.isCustom {
-            root = profile.dataDictionary()
-            inbound["tag"] = "lanun-in"
-            inbound["sniffing"] = [
+            ],
+            "sniffing": [
                 "enabled": true,
                 "routeOnly": true,
                 "destOverride": ["http", "tls", "quic"]
             ]
+        ]
+
+        var hostMap: [String: String] = [:]
+        for (k, v) in resolvedHosts {
+            let ck = k.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let cv = v.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !ck.isEmpty && !cv.isEmpty {
+                hostMap[ck] = cv
+            }
+        }
+        let dialIP = resolvedAddress?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !dialIP.isEmpty {
+            let cleanHost = profile.host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !cleanHost.isEmpty && hostMap[cleanHost] == nil {
+                hostMap[cleanHost] = dialIP
+            }
+        }
+
+        var root: [String: Any]
+        if profile.isCustom {
+            root = profile.dataDictionary()
             root["inbounds"] = [inbound]
             root["log"] = ["loglevel": "error"]
+
+            var outbounds = (root["outbounds"] as? [[String: Any]]) ?? []
+            if !hostMap.isEmpty {
+                outbounds = outbounds.map { applyingResolvedHosts(hostMap, to: $0) }
+            }
+            if root["dns"] == nil {
+                root["dns"] = dnsConfig
+                let hasDnsOut = outbounds.contains { ($0["tag"] as? String) == "dns-out" }
+                if !hasDnsOut {
+                    outbounds.append(dnsOutbound)
+                }
+                var routing = (root["routing"] as? [String: Any]) ?? ["domainStrategy": "AsIs"]
+                var rules = (routing["rules"] as? [[String: Any]]) ?? []
+                rules.insert(dnsRule, at: 0)
+                routing["rules"] = rules
+                root["routing"] = routing
+            }
+            root["outbounds"] = outbounds
         } else {
             var outbound = profile.dataDictionary()
             outbound.removeValue(forKey: "_shareLink")
@@ -1150,18 +1260,53 @@ enum LanunXrayConfig {
                 stream["tlsSettings"] = tls
                 outbound["streamSettings"] = stream
             }
-            let dialIP = resolvedAddress?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if !dialIP.isEmpty {
+            outbound["tag"] = "proxy"
+            if !hostMap.isEmpty {
+                outbound = applyingResolvedHosts(hostMap, to: outbound)
+            } else if !dialIP.isEmpty {
                 outbound = applyingResolvedAddress(dialIP, to: outbound)
             }
             root = [
                 "log": ["loglevel": "error"],
+                "dns": dnsConfig,
+                "routing": [
+                    "domainStrategy": "AsIs",
+                    "rules": [dnsRule]
+                ],
                 "inbounds": [inbound],
-                "outbounds": [outbound]
+                "outbounds": [outbound, dnsOutbound]
             ]
         }
         let data = try JSONSerialization.data(withJSONObject: root, options: [])
         return String(data: data, encoding: .utf8) ?? "{}"
+    }
+
+    private static func applyingResolvedHosts(_ hostMap: [String: String], to outbound: [String: Any]) -> [String: Any] {
+        guard let settings = outbound["settings"] as? [String: Any] else {
+            return outbound
+        }
+        var originalAddr = ""
+        var dialIP = ""
+
+        if let vnext = settings["vnext"] as? [[String: Any]], let first = vnext.first {
+            originalAddr = (first["address"] as? String) ?? ""
+        } else if let servers = settings["servers"] as? [[String: Any]], let first = servers.first {
+            originalAddr = (first["address"] as? String) ?? ""
+        } else if let addr = settings["address"] as? String {
+            originalAddr = addr
+        }
+
+        let trimmed = originalAddr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lookupKey = trimmed.hasPrefix("[") && trimmed.hasSuffix("]") && trimmed.count >= 2
+            ? String(trimmed.dropFirst().dropLast())
+            : trimmed
+        if let mapped = hostMap[lookupKey], !mapped.isEmpty {
+            dialIP = mapped
+        }
+        guard !dialIP.isEmpty else {
+            return outbound
+        }
+        return applyingResolvedAddress(dialIP, to: outbound)
     }
 
     private static func applyingResolvedAddress(_ dialIP: String, to outbound: [String: Any]) -> [String: Any] {
